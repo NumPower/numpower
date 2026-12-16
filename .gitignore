@@ -30,17 +30,22 @@ php_test_results_*.txt
 phpt.*
 run-test-info.php
 run-tests.php
-tests/**/*.diff
-tests/**/*.out
-tests/**/*.php
-tests/**/*.exp
-tests/**/*.log
-tests/**/*.sh
-tests/**/*.db
-tests/**/*.mem
+# run-tests.php output next to each .phpt test in tests/phpt/.
+# Kept to tests/phpt/ so planned sources such as tests/tools/sample.php and the
+# tests/soak/ scripts are not ignored.
+tests/phpt/**/*.diff
+tests/phpt/**/*.out
+tests/phpt/**/*.php
+tests/phpt/**/*.exp
+tests/phpt/**/*.log
+tests/phpt/**/*.sh
+tests/phpt/**/*.db
+tests/phpt/**/*.mem
 tmp-php.ini
 *.dep
 .idea
+# Local MCP server configuration of the developer's IDE
+.mcp.json
 test.php
 *.IoT
 *.loT
@@ -48,3 +53,5 @@ tensor
 test_img.jpg
 composer.lock
 vendor
+# Benchmark raw results of the new layout (build/ is already covered by "build" above)
+/benchmarks/results/*.raw

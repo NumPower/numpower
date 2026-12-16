@@ -1,0 +1,114 @@
+NumPower legacy code: notice
+============================
+
+The legacy/ directory holds the NumPower extension as it existed before the
+2026 core rewrite (code written between June 2023 and July 2024). It stays in
+the repository for reference only and is quarantined:
+
+  * It is not built. No build file outside legacy/ refers to it.
+  * It is excluded from release archives. /.gitattributes marks /legacy as
+    export-ignore, so `git archive` output, and Composer or PIE packages made
+    from it, do not contain this directory.
+  * It is never ported into the new core.
+  * It contains code derived from third-party projects, listed below.
+
+
+Licensing
+---------
+
+Files under legacy/ that are not listed below are original NumPower work
+under the MIT License; see ../LICENSE for the copyright holders. This is the
+finding of the 2026 provenance audit.
+
+The files listed below contain code, comments or messages derived from
+third-party projects. NumPower's own changes in them are under the MIT
+License; the derived portions stay under the upstream license named for each
+group. legacy/LICENSES/ holds the full license texts with the upstream
+copyright notices, the URLs they were fetched from and the fetch dates.
+
+Paths are relative to legacy/.
+
+
+1. NumPy (https://numpy.org, https://github.com/numpy/numpy)
+
+   License:   BSD-3-Clause, see LICENSES/NumPy-BSD-3-Clause.txt
+   Copyright: Copyright (c) 2005-2023, NumPy Developers.
+              Copyright (c) 2005-2024, NumPy Developers.
+              (current upstream notice: Copyright (c) 2005-2026, NumPy
+              Developers.)
+   SPDX:      MIT AND BSD-3-Clause
+   Files:
+     src/iterators.c, src/iterators.h
+     src/ndarray.c, src/ndarray.h
+     src/manipulation.c
+     src/ndmath/calculation.c
+     src/initializers.c (portions)
+     src/indexing.c (the Slice_GetIndices function)
+     stubs/numpower.stubs.php (docblock text taken from NumPy's documentation)
+
+   The audit also found error-message strings copied from NumPy in the legacy
+   sources. This entry covers them wherever they occur.
+
+
+2. SciPy (https://scipy.org, https://github.com/scipy/scipy)
+
+   License:   BSD-3-Clause, see LICENSES/SciPy-BSD-3-Clause.txt
+   Copyright: Copyright (c) 2001-2002 Enthought, Inc. 2003-2023, SciPy
+              Developers.
+              Copyright (c) 2001-2002 Enthought, Inc. 2003-2024, SciPy
+              Developers.
+              (current upstream notice: Copyright (c) 2001-2002 Enthought,
+              Inc. 2003, SciPy Developers.)
+   SPDX:      MIT AND BSD-3-Clause
+   Files:
+     src/ndmath/signal.c, src/ndmath/signal.h (two-dimensional convolution
+     and correlation, including a port of SciPy's _firfilter.c)
+
+
+3. Darknet and Caffe
+
+   Darknet (https://github.com/pjreddie/darknet)
+   License:   public domain, see LICENSES/Darknet-Public-Domain.txt
+              (no copyright notice upstream)
+
+   Caffe (https://caffe.berkeleyvision.org, https://github.com/BVLC/caffe)
+   License:   BSD-2-Clause, see LICENSES/Caffe-BSD-2-Clause.txt
+   Copyright: Copyright (c) 2014-2017 The Regents of the University of
+              California (Regents)
+              Copyright (c) 2014-2017, the respective contributors
+
+   SPDX:      MIT AND BSD-2-Clause (the public-domain Darknet portions add
+              no license terms; NumPower's name for that dedication is
+              LicenseRef-Darknet-Public-Domain)
+   Files:
+     src/dnn.c (the im2col and col2im routines)
+
+
+4. GD (libgd, https://libgd.github.io, https://github.com/libgd/libgd)
+
+   License:   GD, see LICENSES/libgd-GD.txt
+   Copyright: the GD authors listed in that file, among them Cold Spring
+              Harbor Laboratory, Boutell.Com, Inc. and Pierre-Alain Joye
+   SPDX:      GD
+   Files:
+     src/gd.h (from the copy of libgd bundled with php-src,
+     ext/gd/libgd/gd.h; php-src carries the same license for it in
+     README.REDIST.BINS)
+     src/gd_io.h (from upstream libgd)
+
+
+Removed during the P0 provenance cleanup
+----------------------------------------
+
+  * float_rsqrt in src/ndmath/double_math.c: a fast inverse square root that
+    originates in Quake III Arena (GPL-2.0-or-later) and also relied on
+    undefined behaviour. A comment marks where it was.
+  * src/ndmath/cuda/cuda_dnn.cu, which was based on a blog sample published
+    without a license, together with its header src/ndmath/cuda/cuda_dnn.cuh.
+  * The nvcc preamble at the top of Makefile.frag (CUDA_PATH, the deprecated
+    TARGET_ARCH/HOST_COMPILER interface, host and target detection and the
+    internal nvcc flags). It was build boilerplate copied from NVIDIA CUDA
+    Samples Makefiles with the upstream notice removed. The same text appears
+    both in NVIDIA's BSD-3-Clause samples repository and in the samples that
+    older CUDA Toolkits shipped under the NVIDIA end-user license, so its
+    license could not be established. A comment marks where it was.

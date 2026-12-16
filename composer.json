@@ -1,12 +1,16 @@
 {
     "name": "numpower/extension",
+    "description": "NumPower: N-dimensional arrays and numerical computing for PHP (C extension)",
+    "type": "php-ext",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.3 <8.7"
+    },
     "require-dev": {
         "phpbench/phpbench": "^1.0"
     },
-    "autoload-dev": {
-        "psr-4": {
-            "Numpower\\Benchmarks\\": "benchmarks/initializers"
-        }
+    "php-ext": {
+        "extension-name": "numpower"
     },
     "minimum-stability": "dev",
     "prefer-stable": true

@@ -1,0 +1,30 @@
+# Git attributes for NumPower.
+
+# Defaults: Git detects text files and stores them with LF line endings.
+* text=auto
+
+# Shell scripts must keep LF everywhere; Windows batch files keep CRLF.
+*.sh  text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary formats are never converted or diffed as text.
+*.png binary
+*.jpg binary
+*.gif binary
+*.npy binary
+*.gz  binary
+*.zip binary
+
+# Generator inputs and outputs are byte-compared by `generate.php --check`
+# on every platform, so they are LF in the working tree too.
+tools/codegen/**  text eol=lf
+src/generated/**  text eol=lf
+docs/generated/** text eol=lf
+tests/fixtures/** text eol=lf
+
+# Excluded from release archives (`git archive`, Composer/PIE dist).
+/legacy            export-ignore
+/benchmarks        export-ignore
+/tools/third_party export-ignore
+/tools/ci          export-ignore

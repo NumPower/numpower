@@ -6,6 +6,8 @@
 <a href="https://git.io/typing-svg"><img src="https://readme-typing-svg.demolab.com?font=Fira+Code&duration=2000&pause=500&multiline=true&width=435&height=100&separator=%3C&lines=%24a+%3D+nd%3A%3Aarray(%5B%5B1%2C+2%5D%2C+%5B3%2C+4%5D%5D);%3C%24b+%3D+%24a+*+2;%3Cprint_r(%24b);" alt="Typing SVG" /></a>
 </p>
 
+> **`core-refactor` branch:** this branch is a from-scratch rewrite of the NumPower core. The previous extension now lives in `legacy/`, which is not built or supported here, so the build and usage instructions below (the 0.6 extension and its `nd::` API) do not apply to this branch. Use `main` or a released version for the current extension.
+
 Inspired by NumPy, the NumPower library was created to provide the foundation for efficient scientific computing in PHP, as well as leverage the machine learning tools and libraries that already exist and can benefit from it.
 <p></p>
 This C extension developed for PHP can be used to considerably speed up mathematical operations on large datasets and facilitate the manipulation, creation and operation of N-dimensional tensors.

@@ -1,0 +1,38 @@
+Darknet license (public domain; no SPDX identifier exists, so NumPower uses
+LicenseRef-Darknet-Public-Domain)
+===========================================================================
+
+Applies to the Darknet-derived portions of legacy/src/dnn.c (see "Darknet
+and Caffe" in legacy/NOTICE).
+
+The text after the line below is Darknet's current LICENSE file
+("YOLO LICENSE, Version 2"), unmodified. It declares Darknet public domain
+and carries no copyright notice. It has not changed since commit
+e6b3006d1b67f97be70398436fd6cce919897015 (2016-07-29), so it is also the
+text that applied when legacy/src/dnn.c was written (June and July 2024).
+
+The Darknet repository also contains alternative license files (LICENSE.v1,
+LICENSE.gen, LICENSE.fuck, LICENSE.mit, LICENSE.gpl) and LICENSE.meta, which
+states that any of them may be applied to the software on its own. NumPower
+relies only on the main LICENSE file reproduced here.
+
+    Source:   https://github.com/pjreddie/darknet/blob/master/LICENSE
+    Fetched:  2026-12-16, from
+              https://raw.githubusercontent.com/pjreddie/darknet/master/LICENSE
+              (branch master at commit f6afaabcdf85f77e7aff2ec55c020c0e297c77f9)
+    SHA-256 of the fetched file:
+              2021f0b8d6426fbf9a2f0126f1e8a7d3b1d7027c871b9979fa2543b9557000c4
+
+--------------------------------------------------------------------------------
+                                  YOLO LICENSE
+                             Version 2, July 29 2016
+
+THIS SOFTWARE LICENSE IS PROVIDED "ALL CAPS" SO THAT YOU KNOW IT IS SUPER
+SERIOUS AND YOU DON'T MESS AROUND WITH COPYRIGHT LAW BECAUSE YOU WILL GET IN
+TROUBLE HERE ARE SOME OTHER BUZZWORDS COMMONLY IN THESE THINGS WARRANTIES
+LIABILITY CONTRACT TORT LIABLE CLAIMS RESTRICTION MERCHANTABILITY. NOW HERE'S
+THE REAL LICENSE:
+
+0. Darknet is public domain.
+1. Do whatever you want with it.
+2. Stop emailing me about it!

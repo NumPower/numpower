@@ -1,3 +1,6 @@
-This repository includes code derived from the NumPy project (http://www.numpy.org/).
-NumPy is licensed under the BSD 3-Clause License. The original license for NumPy
-can be found at the following link: https://github.com/numpy/numpy/blob/main/LICENSE.txt
+NumPower. Copyright (c) 2023-2026 The NumPower Community, Henrique Borba. MIT License (see LICENSE).
+src/, stubs/, tools/ and tests/ are original NumPower work under MIT, except third_party/ directories,
+which keep their own licenses (see third_party/MANIFEST.json and the LICENSE file in each).
+NumPower aims to be behaviour-compatible with NumPy's documented semantics. It is not affiliated with
+or endorsed by the NumPy project and contains no NumPy code outside legacy/.
+legacy/ (not built, excluded from release archives) contains third-party-derived code; see legacy/NOTICE.

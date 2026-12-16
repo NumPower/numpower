@@ -1,0 +1,54 @@
+# Licensing for files that cannot carry an SPDX comment header.
+# When several annotations
+# match a file, the last one wins. Vendored JSON files in third_party
+# directories need their own annotation below this first one.
+version = 1
+
+[[annotations]]
+path = ["**/*.md", "**/*.json", "**/*.jsonl"]
+SPDX-FileCopyrightText = "2026 The NumPower contributors"
+SPDX-License-Identifier = "MIT"
+
+# These files quote copyright lines that must not be read as their own.
+[[annotations]]
+path = ["NOTICE", "legacy/NOTICE"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 The NumPower contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "CODE_OF_CONDUCT.md"
+precedence = "override"
+SPDX-FileCopyrightText = "Contributor Covenant authors (version 2.0, https://www.contributor-covenant.org)"
+SPDX-License-Identifier = "CC-BY-4.0"
+
+# Upstream license texts for the quarantined legacy code (legacy/NOTICE).
+[[annotations]]
+path = "legacy/LICENSES/NumPy-BSD-3-Clause.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "2005-2026 NumPy Developers"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "legacy/LICENSES/SciPy-BSD-3-Clause.txt"
+precedence = "override"
+SPDX-FileCopyrightText = ["2001-2002 Enthought, Inc.", "2003-2024 SciPy Developers"]
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "legacy/LICENSES/Caffe-BSD-2-Clause.txt"
+precedence = "override"
+SPDX-FileCopyrightText = ["2014-2017 The Regents of the University of California (Regents)", "2014-2017 the respective Caffe contributors"]
+SPDX-License-Identifier = "BSD-2-Clause"
+
+[[annotations]]
+path = "legacy/LICENSES/Darknet-Public-Domain.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "Darknet authors (public-domain dedication, no upstream copyright notice)"
+SPDX-License-Identifier = "LicenseRef-Darknet-Public-Domain"
+
+[[annotations]]
+path = "legacy/LICENSES/libgd-GD.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "1994-2008 Cold Spring Harbor Laboratory, Boutell.Com, Inc., Pierre-Alain Joye and the other GD authors listed in the file"
+SPDX-License-Identifier = "GD"
