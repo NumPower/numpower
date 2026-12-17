@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/binding.md#analyser-extensions
+# References: PHPStan "Developing extensions" documentation (dependency injection configuration); PHPStan user guide (stub files, discovering symbols)
+#
+# PHPStan extension for NumPower: the operator type-specifying extension and the NumPower
+# stub. Paths in this file are relative to the directory of this file (PHPStan resolves
+# relative stubFiles and scanFiles entries against the configuration file that lists them).
+#
+# A stub file only overrides what PHPStan already knows about a class; it does not make
+# the class known. scanFiles lets PHPStan discover NumPower\NDArray when the numpower
+# extension is not loaded into the analysing PHP, and stubFiles supplies the PHPDoc types.
+
+parameters:
+    scanFiles:
+        - ../../stubs/numpower.stub.php
+    stubFiles:
+        - ../../stubs/numpower.stub.php
+
+services:
+    -
+        class: NumPower\PhpStan\NdArrayOperatorExtension
+        tags:
+            - phpstan.broker.operatorTypeSpecifyingExtension

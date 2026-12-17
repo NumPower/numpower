@@ -1,0 +1,62 @@
+[
+    {
+        "name": "php-src gen_stub.php",
+        "url": "https://raw.githubusercontent.com/php/php-src/8aaada3f9605d81a38b8240f93c7389dfbc77ef9/build/gen_stub.php",
+        "commit": "8aaada3f9605d81a38b8240f93c7389dfbc77ef9",
+        "spdx": "BSD-3-Clause",
+        "sha256": "421c70aeed32008f5f3cf82ad8d04a13b2fdb91c5bbc64da2f5a6a4407582cb9",
+        "path": "tools/third_party/php-src/gen_stub.php",
+        "role": "arginfo generator",
+        "shipped": false,
+        "vendored": true,
+        "decision": "P1 build skeleton"
+    },
+    {
+        "name": "php-src LICENSE",
+        "url": "https://raw.githubusercontent.com/php/php-src/8aaada3f9605d81a38b8240f93c7389dfbc77ef9/LICENSE",
+        "commit": "8aaada3f9605d81a38b8240f93c7389dfbc77ef9",
+        "spdx": "BSD-3-Clause",
+        "sha256": "76000691f0de039d3080fe8226131f5c4bb29e8996c1de96b94823fad0499fbd",
+        "path": "tools/third_party/php-src/LICENSE",
+        "role": "license text of gen_stub.php",
+        "shipped": false,
+        "vendored": true,
+        "decision": "P1 build skeleton"
+    },
+    {
+        "name": "utest.h",
+        "url": "https://raw.githubusercontent.com/sheredom/utest.h/5710fc544c70ca10b465e688057799ea32750222/utest.h",
+        "commit": "5710fc544c70ca10b465e688057799ea32750222",
+        "spdx": "Unlicense",
+        "sha256": "71529d4d8acc7b3137584d36d80895fdc6f8a5268c75f4e6c34947c70dcfbb55",
+        "path": "tests/c/third_party/utest/utest.h",
+        "role": "C test framework",
+        "shipped": false,
+        "vendored": true,
+        "decision": "P1 build skeleton"
+    },
+    {
+        "name": "utest.h LICENSE",
+        "url": "https://raw.githubusercontent.com/sheredom/utest.h/5710fc544c70ca10b465e688057799ea32750222/LICENSE",
+        "commit": "5710fc544c70ca10b465e688057799ea32750222",
+        "spdx": "Unlicense",
+        "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c",
+        "path": "tests/c/third_party/utest/LICENSE",
+        "role": "license text of utest.h",
+        "shipped": false,
+        "vendored": true,
+        "decision": "P1 build skeleton"
+    },
+    {
+        "name": "nikic/php-parser",
+        "url": "https://github.com/nikic/PHP-Parser/tree/v5.6.1",
+        "commit": "f103601b29efebd7ff4a1ca7b3eeea9e3336a2a2",
+        "spdx": "BSD-3-Clause",
+        "sha256": "42a193d90b8be1183f54b4526f365f415942dd390118233837f940ec2f3473d5",
+        "path": "vendor/nikic/php-parser",
+        "role": "gen_stub dependency",
+        "shipped": false,
+        "vendored": false,
+        "decision": "P1 build skeleton"
+    }
+]

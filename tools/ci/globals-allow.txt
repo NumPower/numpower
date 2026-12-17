@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#static-analysis
+# References: none
+#
+# Exceptions for check_globals.php: objects that libndcore may keep in writable sections.
+# One entry per line: <symbol> <section> <reason> <ref>
+#   symbol   fnmatch pattern (the Mach-O leading underscore and a $tlv$init suffix are ignored)
+#   section  fnmatch pattern, or the word "tls" for any thread-local section (.tdata, .tbss, .tls$, __thread_*)
+#   reason   free words, no section names
+#   ref      the specification anchor (docs/spec/<file>.md#<anchor>) that justifies the entry (last word of the line)
+#
+# The only expected entry is the thread token byte of the ND_DEBUG thread-affinity check.
+nd_platform_thread_token_byte tls ND_DEBUG-only-thread-token-byte docs/spec/build.md#static-analysis

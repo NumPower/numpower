@@ -1,0 +1,1851 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#ci-matrix
+# References: GitHub Actions workflow syntax; PHP internals build and test documentation; AddressSanitizer, Valgrind, Infer and setup-php documentation
+#
+# Nightly: the wide matrices that are too slow for pull requests.
+#
+# HOW THIS WORKFLOW IS STARTED
+#
+# It runs on workflow_dispatch only. There is no schedule trigger on purpose:
+#
+#   * GitHub evaluates `schedule` only for the copy of a workflow file that sits on the
+#     default branch, and the work this file belongs to is developed on another branch, so
+#     a cron line would have no effect until the file is on the default branch;
+#   * the whole matrix costs many runner hours: it is started on purpose, not by a timer.
+#
+# Start it with "Run workflow" on the Actions page, or with
+#   gh workflow run nightly.yml --ref <branch>
+# A dispatch needs no inputs. A second dispatch on the same ref cancels the run in
+# progress (concurrency group below), so wait for a run to finish before starting another.
+#
+# To make it a real nightly once this file is on the default branch, add under `on:`
+#   schedule:
+#     - cron: '17 3 * * *'
+# and keep workflow_dispatch. The failure issue job at the bottom then reports every red night.
+# docs/spec/build.md#ci-matrix says what a phase needs from the nightlies (three green runs in a row).
+#
+# Cache keys for PHP builds match php-sanitizers.yml (version + thread safety +
+# variant + CRT or OS + script hash), so the two workflows share caches.
+# Known gap, recorded here on purpose: php/php-windows-builder runs an unpinned
+# actions/checkout internally. This file does not use it; the Windows jobs use the
+# repository scripts and a commit-pinned php-sdk-binary-tools checkout.
+#
+# Windows rows for PHP 8.6 run on windows-2025, which is the Visual Studio 2026 image
+# (the windows-2025-vs2026 label is being retired in favour of it); PHP 8.4 and 8.5 use
+# windows-2022 (Visual Studio 2022; the official builds of those branches use its toolset).
+#
+# Supported PHP versions: 8.4 from 8.4.28, 8.5 from 8.5.13, 8.6 and later. PHP 8.3 is no longer
+# supported and has no row in any matrix below, except the refusal row of version-floor-refusal,
+# which shows that the module does not load into an official 8.3 build.
+name: nightly
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLVM_VERSION: '23.1.7'
+  # php/php-sdk-binary-tools, tag php-sdk-2.9.0 (commit checked after the clone).
+  PHP_SDK_TAG: php-sdk-2.9.0
+  PHP_SDK_COMMIT: 81b356186db123ce9cd65149cee4683211a59ebd
+  # Infer 1.3.0 Linux x86_64 release asset; sha256 as published by the release (asset digest) and re-computed from a download.
+  INFER_VERSION: '1.3.0'
+  INFER_SHA256: 02be62ba931cb43e2d42bbf7abf4bd9a410cf8464cce5453934e25c90a825850
+  # Sanitizer switches PHP's configure adds, plus -fno-sanitize=function for clang.
+  SAN_CFLAGS: -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-sanitize=object-size -fno-sanitize=function -fno-omit-frame-pointer -g
+  SAN_LDFLAGS: -fsanitize=address,undefined
+  HOT_LOOP: opcache.jit_hot_loop=1
+  HOT_FUNC: opcache.jit_hot_func=1
+  HOT_RETURN: opcache.jit_hot_return=1
+  HOT_SIDE_EXIT: opcache.jit_hot_side_exit=1
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Debug PHP, Linux: 8.4 to 8.6, NTS and ZTS, JIT off / tracing / function.
+  # ---------------------------------------------------------------------------
+  debug-linux:
+    name: debug-linux (${{ matrix.php }} ${{ matrix.ts }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.4', '8.5', '8.6']
+        ts: [nts, zts]
+    env:
+      PHP_BRANCH: ${{ matrix.php }}
+      PHP_TS: ${{ matrix.ts }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the latest patch release of the branch
+        run: |
+          set -euo pipefail
+          v="$(curl -fsSL --retry 3 "https://www.php.net/releases/index.php?json&version=${PHP_BRANCH}" | jq -r '.version')"
+          case "$v" in
+            "${PHP_BRANCH}".*) ;;
+            *) echo "unexpected version '$v' for branch ${PHP_BRANCH}" >&2; exit 1 ;;
+          esac
+          # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
+          # a branch that resolves to an older patch release fails here, with the reason.
+          case "$v" in
+            8.4.*) floor=8.4.28 ;;
+            8.5.*) floor=8.5.13 ;;
+            *) floor="" ;;
+          esac
+          if [ -n "$floor" ] && ! printf '%s\n%s\n' "$floor" "$v" | sort -V -C; then
+            echo "PHP $v is below the minimum patch release $floor of its branch" >&2
+            exit 1
+          fi
+          echo "PHP version: $v"
+          echo "PHP_VERSION=$v" >> "$GITHUB_ENV"
+          echo "PHP_PREFIX=$HOME/np-php/${PHP_TS}-debug" >> "$GITHUB_ENV"
+
+      - name: Restore the PHP debug build
+        id: php-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_PREFIX }}
+          key: php-${{ env.PHP_VERSION }}-${{ matrix.ts }}-debug-ubuntu-24.04-gcc-${{ hashFiles('tools/ci/build-php.sh') }}
+
+      - name: Install PHP build dependencies
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends autoconf bison re2c libgmp-dev libxml2-dev libsqlite3-dev pkg-config
+
+      - name: Build PHP (debug) from source
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-php.sh --version "$PHP_VERSION" --ts "$PHP_TS" --variant debug \
+            --prefix "$PHP_PREFIX" --src-cache "$RUNNER_TEMP/php-src-cache" --jobs "$(nproc)" --cc gcc
+
+      - name: Save the PHP debug build
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_PREFIX }}
+          key: ${{ steps.php-cache.outputs.cache-primary-key }}
+
+      - name: Build the extension (--enable-numpower-debug)
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-ext.sh --php-config "$PHP_PREFIX/bin/php-config" --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext-debug" --cc gcc \
+            --configure-args "--enable-numpower --enable-numpower-dev --enable-numpower-debug"
+
+      - name: phpt (JIT off, opcache off)
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$PHP_PREFIX/bin/php-config" --out "$RUNNER_TEMP/ext-debug" \
+            --with-ext gmp --jit off --opcache off --report-dir "$RUNNER_TEMP/phpt-off"
+
+      - name: phpt (JIT tracing, opcache on)
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$PHP_PREFIX/bin/php-config" --out "$RUNNER_TEMP/ext-debug" \
+            --with-ext gmp --jit tracing --opcache on --report-dir "$RUNNER_TEMP/phpt-tracing"
+
+      - name: phpt (JIT function, opcache on)
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$PHP_PREFIX/bin/php-config" --out "$RUNNER_TEMP/ext-debug" \
+            --with-ext gmp --jit function --opcache on --report-dir "$RUNNER_TEMP/phpt-function"
+
+      - name: Upload phpt failure reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-linux-${{ matrix.php }}-${{ matrix.ts }}-phpt
+          path: |
+            ${{ runner.temp }}/phpt-off
+            ${{ runner.temp }}/phpt-tracing
+            ${{ runner.temp }}/phpt-function
+            ${{ runner.temp }}/ext-debug/build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Debug PHP, Windows: 8.4 to 8.6, NTS and TS, JIT off / tracing.
+  # ---------------------------------------------------------------------------
+  debug-windows:
+    name: debug-windows (${{ matrix.php }} ${{ matrix.ts }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.4', '8.5', '8.6']
+        ts: [nts, ts]
+        include:
+          - php: '8.4'
+            runner: windows-2022
+            starter: vs17
+            crt: vs17
+          - php: '8.5'
+            runner: windows-2022
+            starter: vs17
+            crt: vs17
+          - php: '8.6'
+            runner: windows-2025
+            starter: vs18
+            crt: vs18
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PHP_BRANCH: ${{ matrix.php }}
+      PHP_TS: ${{ matrix.ts }}
+      PHP_OUT: C:\np\php-${{ matrix.ts }}-debug
+      PHP_SDK_DIR: C:\np\sdk
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the PHP source and run-tests.php (branch entry, resolves the latest patch)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cache = 'C:\np\fetch'
+          $global:LASTEXITCODE = 0
+          & tools/dev/fetch-php-windows.ps1 -CacheDir $cache -Versions $env:PHP_BRANCH -Ts $env:PHP_TS -WithSource
+          if ($LASTEXITCODE -ne 0) { throw "fetch-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+          $zip = Get-ChildItem (Join-Path $cache 'src') -Filter 'php-*-src.zip' | Select-Object -First 1
+          if ($null -eq $zip) { throw 'source zip not found' }
+          $ver = $zip.Name -replace '^php-(.+)-src\.zip$', '$1'
+          # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
+          # a branch that resolves to an older patch release fails here, with the reason.
+          $floors = @{ '8.4' = '8.4.28'; '8.5' = '8.5.13' }
+          $branch = ($ver -split '\.')[0..1] -join '.'
+          if ($floors.ContainsKey($branch) -and [version]$ver -lt [version]$floors[$branch]) {
+            throw "PHP $ver is below the minimum patch release $($floors[$branch]) of its branch"
+          }
+          Write-Host "PHP version: $ver"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_VERSION=$ver"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_SRC_ZIP=$($zip.FullName)"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_RUN_TESTS=$(Join-Path $cache "runtests\$ver\run-tests.php")"
+
+      - name: Fetch php-sdk-binary-tools (commit pinned)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch $env:PHP_SDK_TAG https://github.com/php/php-sdk-binary-tools.git $env:PHP_SDK_DIR
+          if ($LASTEXITCODE -ne 0) { throw 'php-sdk clone failed' }
+          $head = (git -C $env:PHP_SDK_DIR rev-parse HEAD).Trim()
+          if ($head -ne $env:PHP_SDK_COMMIT) { throw "php-sdk commit mismatch: $head" }
+
+      - name: Restore the PHP debug build
+        id: php-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_OUT }}
+          key: php-${{ env.PHP_VERSION }}-${{ matrix.ts }}-debug-${{ matrix.crt }}-${{ matrix.runner }}-${{ hashFiles('tools/ci/build-php-windows.ps1') }}
+
+      - name: Build PHP (debug) from source
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        env:
+          STARTER: ${{ matrix.starter }}
+          CRT: ${{ matrix.crt }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/build-php-windows.ps1 -Version $env:PHP_VERSION -Ts $env:PHP_TS -Variant debug `
+            -SrcZip $env:PHP_SRC_ZIP -Sdk $env:PHP_SDK_DIR -Deps 'C:\np\deps' -Out $env:PHP_OUT `
+            -Starter $env:STARTER -Crt $env:CRT
+          if ($LASTEXITCODE -ne 0) { throw "build-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Save the PHP debug build
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_OUT }}
+          key: ${{ steps.php-cache.outputs.cache-primary-key }}
+
+      - name: Build the extension (--enable-numpower-debug)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/build-ext-windows.ps1 -Devel (Join-Path $env:PHP_OUT 'devel') -Php $env:PHP_OUT -Sdk $env:PHP_SDK_DIR `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'ext-debug') -Toolset msvc `
+            -ConfigureArgs '--enable-numpower=shared --enable-numpower-dev --enable-numpower-debug'
+          if ($LASTEXITCODE -ne 0) { throw "build-ext-windows.ps1 failed with exit code $LASTEXITCODE" }
+          $dll = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'ext-debug') -Recurse -Filter 'php_numpower.dll' | Select-Object -First 1
+          if ($null -eq $dll) { throw 'php_numpower.dll not found' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "NP_EXT_DLL=$($dll.FullName)"
+
+      - name: phpt (JIT off, opcache off)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/run-phpt-windows.ps1 -Php "$env:PHP_OUT\php.exe" -RunTests $env:PHP_RUN_TESTS -Ext $env:NP_EXT_DLL `
+            -ExtDir "$env:PHP_OUT\ext" -Jit off -Opcache off -WithExt gmp -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-off')
+          if ($LASTEXITCODE -ne 0) { throw "run-phpt-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: phpt (JIT tracing, opcache on)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/run-phpt-windows.ps1 -Php "$env:PHP_OUT\php.exe" -RunTests $env:PHP_RUN_TESTS -Ext $env:NP_EXT_DLL `
+            -ExtDir "$env:PHP_OUT\ext" -Jit tracing -Opcache on -WithExt gmp -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-tracing')
+          if ($LASTEXITCODE -ne 0) { throw "run-phpt-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Upload phpt failure reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-windows-${{ matrix.php }}-${{ matrix.ts }}-phpt
+          path: |
+            ${{ runner.temp }}\phpt-off
+            ${{ runner.temp }}\phpt-tracing
+            ${{ runner.temp }}\ext-debug\build.log
+            ${{ env.PHP_OUT }}.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Debug PHP, macOS: 8.6 NTS.
+  # ---------------------------------------------------------------------------
+  debug-macos:
+    name: debug-macos (8.6 nts)
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      PHP_BRANCH: '8.6'
+      PHP_TS: nts
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the latest patch release of the branch
+        run: |
+          set -euo pipefail
+          v="$(curl -fsSL --retry 3 "https://www.php.net/releases/index.php?json&version=${PHP_BRANCH}" | jq -r '.version')"
+          case "$v" in
+            "${PHP_BRANCH}".*) ;;
+            *) echo "unexpected version '$v' for branch ${PHP_BRANCH}" >&2; exit 1 ;;
+          esac
+          echo "PHP version: $v"
+          echo "PHP_VERSION=$v" >> "$GITHUB_ENV"
+          echo "PHP_PREFIX=$HOME/np-php/${PHP_TS}-debug" >> "$GITHUB_ENV"
+
+      - name: Restore the PHP debug build
+        id: php-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_PREFIX }}
+          key: php-${{ env.PHP_VERSION }}-nts-debug-macos-15-appleclang-${{ hashFiles('tools/ci/build-php.sh') }}
+
+      - name: Install PHP build dependencies (Homebrew)
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          brew install autoconf automake bison re2c gmp pkgconf
+
+      - name: Build PHP (debug) from source
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-php.sh --version "$PHP_VERSION" --ts "$PHP_TS" --variant debug \
+            --prefix "$PHP_PREFIX" --src-cache "$RUNNER_TEMP/php-src-cache" --jobs "$(sysctl -n hw.ncpu)" --cc clang
+
+      - name: Save the PHP debug build
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_PREFIX }}
+          key: ${{ steps.php-cache.outputs.cache-primary-key }}
+
+      - name: Build the extension (--enable-numpower-debug)
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-ext.sh --php-config "$PHP_PREFIX/bin/php-config" --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext-debug" --cc clang \
+            --configure-args "--enable-numpower --enable-numpower-dev --enable-numpower-debug"
+
+      - name: phpt (JIT off, opcache off)
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$PHP_PREFIX/bin/php-config" --out "$RUNNER_TEMP/ext-debug" \
+            --with-ext gmp --jit off --opcache off --report-dir "$RUNNER_TEMP/phpt-off"
+
+      - name: phpt (JIT tracing, opcache on)
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$PHP_PREFIX/bin/php-config" --out "$RUNNER_TEMP/ext-debug" \
+            --with-ext gmp --jit tracing --opcache on --report-dir "$RUNNER_TEMP/phpt-tracing"
+
+      - name: phpt (JIT function, opcache on)
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$PHP_PREFIX/bin/php-config" --out "$RUNNER_TEMP/ext-debug" \
+            --with-ext gmp --jit function --opcache on --report-dir "$RUNNER_TEMP/phpt-function"
+
+      - name: Upload phpt failure reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-macos-phpt
+          path: |
+            ${{ runner.temp }}/phpt-off
+            ${{ runner.temp }}/phpt-tracing
+            ${{ runner.temp }}/phpt-function
+            ${{ runner.temp }}/ext-debug/build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # ASan PHP, Linux: 8.6 NTS and 8.6 ZTS. Four runs per build:
+  # opcache off; opcache + protect_memory; JIT tracing (hot counters 1); JIT function.
+  # ---------------------------------------------------------------------------
+  asan-linux:
+    name: asan-linux (${{ matrix.php }} ${{ matrix.ts }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - php: '8.6'
+            ts: nts
+          - php: '8.6'
+            ts: zts
+    env:
+      PHP_BRANCH: ${{ matrix.php }}
+      PHP_TS: ${{ matrix.ts }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (no-op when restored from the cache)
+        run: bash tools/ci/install-llvm.sh "$LLVM_VERSION" "$HOME/llvm"
+
+      - name: Save the LLVM cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Put LLVM on PATH and relax address-space randomization for the sanitizer runtime
+        run: |
+          set -euo pipefail
+          echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+          sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Resolve the latest patch release of the branch
+        run: |
+          set -euo pipefail
+          v="$(curl -fsSL --retry 3 "https://www.php.net/releases/index.php?json&version=${PHP_BRANCH}" | jq -r '.version')"
+          case "$v" in
+            "${PHP_BRANCH}".*) ;;
+            *) echo "unexpected version '$v' for branch ${PHP_BRANCH}" >&2; exit 1 ;;
+          esac
+          echo "PHP version: $v"
+          echo "PHP_VERSION=$v" >> "$GITHUB_ENV"
+          echo "PHP_PREFIX=$HOME/np-php/${PHP_TS}-asan" >> "$GITHUB_ENV"
+
+      - name: Restore the PHP ASan build
+        id: php-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_PREFIX }}
+          key: php-${{ env.PHP_VERSION }}-${{ matrix.ts }}-asan-ubuntu-24.04-clang-${{ env.LLVM_VERSION }}-${{ hashFiles('tools/ci/build-php.sh') }}
+
+      - name: Install PHP build dependencies
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends autoconf bison re2c libgmp-dev libxml2-dev libsqlite3-dev pkg-config
+
+      - name: Build PHP (asan, clang) from source
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-php.sh --version "$PHP_VERSION" --ts "$PHP_TS" --variant asan \
+            --prefix "$PHP_PREFIX" --src-cache "$RUNNER_TEMP/php-src-cache" --jobs "$(nproc)" --cc clang
+
+      - name: Save the PHP ASan build
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_PREFIX }}
+          key: ${{ steps.php-cache.outputs.cache-primary-key }}
+
+      - name: Build the extension with the same sanitizer flags
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-ext.sh --php-config "$PHP_PREFIX/bin/php-config" --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext-asan" --cc clang \
+            --cflags "$SAN_CFLAGS" --ldflags "$SAN_LDFLAGS" \
+            --configure-args "--enable-numpower --enable-numpower-dev"
+
+      - name: phpt --asan (opcache off)
+        env:
+          ZEND_DONT_UNLOAD_MODULES: '1'
+          ASAN_OPTIONS: exitcode=139:detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1
+          LSAN_OPTIONS: print_suppressions=0
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$PHP_PREFIX/bin/php-config" --out "$RUNNER_TEMP/ext-asan" \
+            --with-ext gmp --asan --repeat 2 --jit off --opcache off --report-dir "$RUNNER_TEMP/phpt-asan-opcache-off"
+
+      - name: phpt --asan (opcache on, opcache.protect_memory=1)
+        env:
+          ZEND_DONT_UNLOAD_MODULES: '1'
+          ASAN_OPTIONS: exitcode=139:detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1
+          LSAN_OPTIONS: print_suppressions=0
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$PHP_PREFIX/bin/php-config" --out "$RUNNER_TEMP/ext-asan" \
+            --with-ext gmp --asan --repeat 2 --jit off --opcache on --extra-ini opcache.protect_memory=1 \
+            --report-dir "$RUNNER_TEMP/phpt-asan-protect-memory"
+
+      - name: phpt --asan (JIT tracing, hot counters at 1)
+        env:
+          ZEND_DONT_UNLOAD_MODULES: '1'
+          ASAN_OPTIONS: exitcode=139:detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1
+          LSAN_OPTIONS: print_suppressions=0
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$PHP_PREFIX/bin/php-config" --out "$RUNNER_TEMP/ext-asan" \
+            --with-ext gmp --asan --repeat 2 --jit tracing --opcache on \
+            --extra-ini "$HOT_LOOP" --extra-ini "$HOT_FUNC" --extra-ini "$HOT_RETURN" --extra-ini "$HOT_SIDE_EXIT" \
+            --report-dir "$RUNNER_TEMP/phpt-asan-tracing"
+
+      - name: phpt --asan (JIT function)
+        env:
+          ZEND_DONT_UNLOAD_MODULES: '1'
+          ASAN_OPTIONS: exitcode=139:detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1
+          LSAN_OPTIONS: print_suppressions=0
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$PHP_PREFIX/bin/php-config" --out "$RUNNER_TEMP/ext-asan" \
+            --with-ext gmp --asan --repeat 2 --jit function --opcache on --report-dir "$RUNNER_TEMP/phpt-asan-function"
+
+      - name: Upload phpt failure reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asan-linux-${{ matrix.php }}-${{ matrix.ts }}-phpt
+          path: |
+            ${{ runner.temp }}/phpt-asan-*
+            ${{ runner.temp }}/ext-asan/build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # ASan PHP, Windows: 8.6 NTS and TS.
+  # ---------------------------------------------------------------------------
+  asan-windows:
+    name: asan-windows (8.6 ${{ matrix.ts }})
+    runs-on: windows-2025
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        ts: [nts, ts]
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PHP_BRANCH: '8.6'
+      PHP_TS: ${{ matrix.ts }}
+      PHP_OUT: C:\np\php-${{ matrix.ts }}-asan
+      PHP_SDK_DIR: C:\np\sdk
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the PHP source and run-tests.php (branch entry, resolves the latest patch)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cache = 'C:\np\fetch'
+          $global:LASTEXITCODE = 0
+          & tools/dev/fetch-php-windows.ps1 -CacheDir $cache -Versions $env:PHP_BRANCH -Ts $env:PHP_TS -WithSource
+          if ($LASTEXITCODE -ne 0) { throw "fetch-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+          $zip = Get-ChildItem (Join-Path $cache 'src') -Filter 'php-*-src.zip' | Select-Object -First 1
+          if ($null -eq $zip) { throw 'source zip not found' }
+          $ver = $zip.Name -replace '^php-(.+)-src\.zip$', '$1'
+          Write-Host "PHP version: $ver"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_VERSION=$ver"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_SRC_ZIP=$($zip.FullName)"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_RUN_TESTS=$(Join-Path $cache "runtests\$ver\run-tests.php")"
+
+      - name: Fetch php-sdk-binary-tools (commit pinned)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch $env:PHP_SDK_TAG https://github.com/php/php-sdk-binary-tools.git $env:PHP_SDK_DIR
+          if ($LASTEXITCODE -ne 0) { throw 'php-sdk clone failed' }
+          $head = (git -C $env:PHP_SDK_DIR rev-parse HEAD).Trim()
+          if ($head -ne $env:PHP_SDK_COMMIT) { throw "php-sdk commit mismatch: $head" }
+
+      - name: Put the MSVC ASan runtime directory on PATH
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -property installationPath | Select-Object -First 1)
+          if (-not $vs) { throw 'Visual Studio installation not found' }
+          # Newest MSVC toolset, native x64 host and target; the Hostx86 directories hold a cross-build copy.
+          $tools = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          $dir = Join-Path $tools.FullName 'bin\Hostx64\x64'
+          if (-not (Test-Path -LiteralPath (Join-Path $dir 'clang_rt.asan_dynamic-x86_64.dll'))) { throw "clang_rt.asan_dynamic-x86_64.dll not found in $dir" }
+          Write-Host "ASan runtime directory: $dir"
+          # On PATH for every later step, and named for run-phpt-windows.ps1, which does not find the runtime on its own here.
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $dir
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "NP_ASAN_RUNTIME_DIR=$dir"
+
+      - name: Restore the PHP ASan build
+        id: php-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_OUT }}
+          key: php-${{ env.PHP_VERSION }}-${{ matrix.ts }}-asan-vs18-windows-2025-${{ hashFiles('tools/ci/build-php-windows.ps1') }}
+
+      - name: Build PHP (asan) from source
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/build-php-windows.ps1 -Version $env:PHP_VERSION -Ts $env:PHP_TS -Variant asan `
+            -SrcZip $env:PHP_SRC_ZIP -Sdk $env:PHP_SDK_DIR -Deps 'C:\np\deps' -Out $env:PHP_OUT `
+            -Starter vs18 -Crt vs18
+          if ($LASTEXITCODE -ne 0) { throw "build-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Save the PHP ASan build
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_OUT }}
+          key: ${{ steps.php-cache.outputs.cache-primary-key }}
+
+      # See php-sanitizers.yml: --enable-numpower-zend-debug stands in for the Makefile rewrite switch.
+      - name: Build the extension (--enable-numpower-asan --enable-numpower-zend-debug)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/build-ext-windows.ps1 -Devel (Join-Path $env:PHP_OUT 'devel') -Php $env:PHP_OUT -Sdk $env:PHP_SDK_DIR `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'ext-asan') -Toolset msvc -AsanRuntimeOnPath `
+            -ConfigureArgs '--enable-numpower=shared --enable-numpower-dev --enable-numpower-asan --enable-numpower-zend-debug'
+          if ($LASTEXITCODE -ne 0) { throw "build-ext-windows.ps1 failed with exit code $LASTEXITCODE" }
+          $dll = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'ext-asan') -Recurse -Filter 'php_numpower.dll' | Select-Object -First 1
+          if ($null -eq $dll) { throw 'php_numpower.dll not found' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "NP_EXT_DLL=$($dll.FullName)"
+
+      - name: phpt without --asan (zend_mm debug leak report)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/run-phpt-windows.ps1 -Php "$env:PHP_OUT\php.exe" -RunTests $env:PHP_RUN_TESTS -Ext $env:NP_EXT_DLL `
+            -ExtDir "$env:PHP_OUT\ext" -Jit off -Opcache off -WithExt gmp -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-mm')
+          if ($LASTEXITCODE -ne 0) { throw "run-phpt-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: phpt with --asan (JIT off)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/run-phpt-windows.ps1 -Php "$env:PHP_OUT\php.exe" -RunTests $env:PHP_RUN_TESTS -Ext $env:NP_EXT_DLL `
+            -ExtDir "$env:PHP_OUT\ext" -Jit off -Opcache off -Asan -WithExt gmp -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-asan')
+          if ($LASTEXITCODE -ne 0) { throw "run-phpt-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: phpt with --asan (JIT tracing, hot counters at 1)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/run-phpt-windows.ps1 -Php "$env:PHP_OUT\php.exe" -RunTests $env:PHP_RUN_TESTS -Ext $env:NP_EXT_DLL `
+            -ExtDir "$env:PHP_OUT\ext" -Jit tracing -Opcache on -Asan `
+            -WithExt gmp -ExtraIni $env:HOT_LOOP, $env:HOT_FUNC, $env:HOT_RETURN, $env:HOT_SIDE_EXIT `
+            -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-asan-tracing')
+          if ($LASTEXITCODE -ne 0) { throw "run-phpt-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Upload phpt failure reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asan-windows-${{ matrix.ts }}-phpt
+          path: |
+            ${{ runner.temp }}\phpt-mm
+            ${{ runner.temp }}\phpt-asan
+            ${{ runner.temp }}\phpt-asan-tracing
+            ${{ runner.temp }}\ext-asan\build.log
+            ${{ env.PHP_OUT }}.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # One-off for open check S14 (docs/spec/build.md#open-checks): does an extension DLL built
+  # with the MSVC AddressSanitizer run inside a release php.exe? Official PHP 8.6 NTS and its
+  # devel pack; the extension gets --enable-numpower-asan and not --enable-numpower-zend-debug,
+  # because the engine is a release build. The job never fails the workflow
+  # (continue-on-error); it records the answer in the job summary and in s14-result.json:
+  #   build_exit 0   the DLL builds and loads in the release php.exe; the suite then runs with
+  #                  JIT off, once plainly and once with --asan (USE_ZEND_ALLOC=0 and the
+  #                  tracked allocator, so PHP's own allocations pass through the sanitizer too);
+  #   build_exit 21  it builds but the load check fails: Windows ASan phpt runs then only
+  #                  against the source-built ASan PHP (asan-windows above);
+  #   other          the build itself failed (the log is uploaded).
+  # ---------------------------------------------------------------------------
+  msvc-asan-release-php:
+    name: msvc-asan-release-php (S14, official 8.6 nts)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    continue-on-error: true
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PHP_BRANCH: '8.6'
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch official PHP and php-sdk-binary-tools (branch entry, commit pinned)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/dev/fetch-php-windows.ps1 -CacheDir 'C:\np\fetch' -Versions $env:PHP_BRANCH -Ts nts
+          if ($LASTEXITCODE -ne 0) { throw "fetch-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch $env:PHP_SDK_TAG https://github.com/php/php-sdk-binary-tools.git 'C:\np\sdk'
+          if ($LASTEXITCODE -ne 0) { throw 'php-sdk clone failed' }
+          $head = (git -C 'C:\np\sdk' rev-parse HEAD).Trim()
+          if ($head -ne $env:PHP_SDK_COMMIT) { throw "php-sdk commit mismatch: $head" }
+          $php = Get-ChildItem 'C:\np\fetch\php' -Directory | Where-Object { $_.Name -like '*-nts' } | Select-Object -First 1
+          $ver = $php.Name -replace '-nts$', ''
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_DIR=$($php.FullName)"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_RUN_TESTS=C:\np\fetch\runtests\$ver\run-tests.php"
+
+      - name: Put the MSVC ASan runtime directory on PATH
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -property installationPath | Select-Object -First 1)
+          if (-not $vs) { throw 'Visual Studio installation not found' }
+          $tools = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          $dir = Join-Path $tools.FullName 'bin\Hostx64\x64'
+          if (-not (Test-Path -LiteralPath (Join-Path $dir 'clang_rt.asan_dynamic-x86_64.dll'))) { throw "clang_rt.asan_dynamic-x86_64.dll not found in $dir" }
+          Write-Host "ASan runtime directory: $dir"
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $dir
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "NP_ASAN_RUNTIME_DIR=$dir"
+
+      - name: Build the extension (--enable-numpower-asan) against the release devel pack
+        id: build
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $devel = Get-ChildItem 'C:\np\fetch\devel' -Directory | Where-Object { $_.Name -like '*-nts' } | Select-Object -First 1
+          if ($null -eq $devel) { throw 'devel pack not found' }
+          $out = Join-Path $env:RUNNER_TEMP 'ext-asan-release'
+          New-Item -ItemType Directory -Force -Path $env:RUNNER_TEMP | Out-Null
+          $log = Join-Path $env:RUNNER_TEMP 's14-build-ext.log'
+          $global:LASTEXITCODE = 0
+          & tools/ci/build-ext-windows.ps1 -Devel $devel.FullName -Php $env:PHP_DIR -Sdk 'C:\np\sdk' -OutDir $out -Toolset msvc -AsanRuntimeOnPath `
+            -ConfigureArgs '--enable-numpower=shared --enable-numpower-dev --enable-numpower-asan' 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "exit_code=$code"
+          if ($code -ne 0) { throw "build-ext-windows.ps1 failed with exit code $code" }
+          $dll = Get-ChildItem $out -Recurse -Filter 'php_numpower.dll' | Select-Object -First 1
+          if ($null -eq $dll) { throw 'php_numpower.dll not found' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "NP_EXT_DLL=$($dll.FullName)"
+
+      - name: phpt, JIT off, release php.exe with the ASan extension
+        id: phpt
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/run-phpt-windows.ps1 -Php "$env:PHP_DIR\php.exe" -RunTests $env:PHP_RUN_TESTS -Ext $env:NP_EXT_DLL `
+            -ExtDir "$env:PHP_DIR\ext" -Jit off -Opcache off -WithExt gmp -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-s14')
+          if ($LASTEXITCODE -ne 0) { throw "run-phpt-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: phpt with --asan, JIT off, release php.exe with the ASan extension
+        id: phpt-asan
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/run-phpt-windows.ps1 -Php "$env:PHP_DIR\php.exe" -RunTests $env:PHP_RUN_TESTS -Ext $env:NP_EXT_DLL `
+            -ExtDir "$env:PHP_DIR\ext" -Jit off -Opcache off -Asan -WithExt gmp -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-s14-asan')
+          if ($LASTEXITCODE -ne 0) { throw "run-phpt-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Record the result of open check S14
+        if: always()
+        env:
+          BUILD_EXIT: ${{ steps.build.outputs.exit_code }}
+          PHPT_OUTCOME: ${{ steps.phpt.outcome }}
+          PHPT_ASAN_OUTCOME: ${{ steps.phpt-asan.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 's14'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $phpVersion = ''
+          if ($env:PHP_DIR) { $phpVersion = (& "$env:PHP_DIR\php.exe" -n -r 'echo PHP_VERSION;') }
+          $exit = $env:BUILD_EXIT
+          $verdict = 'the build did not finish (see the build log)'
+          if ($exit -eq '0') { $verdict = 'the ASan extension DLL builds and loads in the release php.exe' }
+          elseif ($exit -eq '21') { $verdict = 'the ASan extension DLL builds but does NOT load in the release php.exe' }
+          elseif ($exit) { $verdict = "the build failed with exit code $exit" }
+          $result = [ordered]@{
+            check = 'S14'
+            php = $phpVersion
+            build_exit = $exit
+            verdict = $verdict
+            phpt_jit_off = $env:PHPT_OUTCOME
+            phpt_jit_off_asan = $env:PHPT_ASAN_OUTCOME
+          }
+          $result | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 's14-result.json') -Encoding utf8
+          $lines = @('### Open check S14: MSVC-ASan extension in a release php.exe', '',
+            ('PHP: ' + $phpVersion), ('Verdict: ' + $verdict), ('phpt, JIT off: ' + $env:PHPT_OUTCOME), ('phpt, JIT off, --asan: ' + $env:PHPT_ASAN_OUTCOME))
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $lines -Encoding utf8
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 's14-build-ext.log') -Destination $dir -ErrorAction SilentlyContinue
+
+      - name: Upload the S14 result and the failure evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msvc-asan-release-php-s14
+          path: |
+            ${{ runner.temp }}\s14
+            ${{ runner.temp }}\phpt-s14
+            ${{ runner.temp }}\phpt-s14-asan
+            ${{ runner.temp }}\ext-asan-release\build.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Core presets that are too slow for pull requests.
+  # ---------------------------------------------------------------------------
+  core-presets-nightly:
+    name: core-presets-nightly (${{ matrix.preset }})
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [clangcl-ubsan, msvc-debug-crt]
+    env:
+      PRESET: ${{ matrix.preset }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Developer command prompt (x64)
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        if: matrix.preset == 'clangcl-ubsan'
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\np\llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.ps1') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (no-op when restored from the cache)
+        if: matrix.preset == 'clangcl-ubsan'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/install-llvm.ps1 $env:LLVM_VERSION 'C:\np\llvm'
+          if ($LASTEXITCODE -ne 0) { throw "install-llvm.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Save the LLVM cache
+        if: matrix.preset == 'clangcl-ubsan' && steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\np\llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.ps1') }}
+
+      - name: Put LLVM and its sanitizer runtime directory on PATH
+        if: matrix.preset == 'clangcl-ubsan'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value 'C:\np\llvm\bin'
+          # The clangcl presets read ND_LLVM_BIN (the directory with clang-cl).
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value 'ND_LLVM_BIN=C:\np\llvm\bin'
+          $rt = Get-ChildItem 'C:\np\llvm\lib\clang' -Recurse -Filter 'clang_rt.ubsan_standalone_dynamic-x86_64.dll' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -ne $rt) { Add-Content -LiteralPath $env:GITHUB_PATH -Value $rt.DirectoryName }
+
+      # PowerShell, not bash: under Git Bash the link.exe of Git for Windows comes ahead of the MSVC linker.
+      - name: Configure, build and test (${{ matrix.preset }})
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --preset $env:PRESET
+          if ($LASTEXITCODE -ne 0) { throw "configure failed with exit code $LASTEXITCODE" }
+          cmake --build --preset $env:PRESET
+          if ($LASTEXITCODE -ne 0) { throw "build failed with exit code $LASTEXITCODE" }
+          ctest --preset $env:PRESET -L "unit|negative|fuzz-replay" --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "ctest failed with exit code $LASTEXITCODE" }
+
+  # ---------------------------------------------------------------------------
+  # Valgrind over the phpt suite, release PHP 8.6 NTS.
+  # ---------------------------------------------------------------------------
+  valgrind-phpt:
+    name: valgrind-phpt (8.6 nts release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      PHP_BRANCH: '8.6'
+      PHP_TS: nts
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the latest patch release of the branch
+        run: |
+          set -euo pipefail
+          v="$(curl -fsSL --retry 3 "https://www.php.net/releases/index.php?json&version=${PHP_BRANCH}" | jq -r '.version')"
+          case "$v" in
+            "${PHP_BRANCH}".*) ;;
+            *) echo "unexpected version '$v' for branch ${PHP_BRANCH}" >&2; exit 1 ;;
+          esac
+          echo "PHP version: $v"
+          echo "PHP_VERSION=$v" >> "$GITHUB_ENV"
+          echo "PHP_PREFIX=$HOME/np-php/${PHP_TS}-release" >> "$GITHUB_ENV"
+
+      - name: Restore the PHP release build
+        id: php-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_PREFIX }}
+          key: php-${{ env.PHP_VERSION }}-nts-release-ubuntu-24.04-gcc-${{ hashFiles('tools/ci/build-php.sh') }}
+
+      - name: Install build dependencies and Valgrind
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends autoconf bison re2c libgmp-dev libxml2-dev libsqlite3-dev pkg-config valgrind
+
+      - name: Build PHP (release) from source
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-php.sh --version "$PHP_VERSION" --ts "$PHP_TS" --variant release \
+            --prefix "$PHP_PREFIX" --src-cache "$RUNNER_TEMP/php-src-cache" --jobs "$(nproc)" --cc gcc
+
+      - name: Save the PHP release build
+        if: steps.php-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PHP_PREFIX }}
+          key: ${{ steps.php-cache.outputs.cache-primary-key }}
+
+      - name: Build the extension
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-ext.sh --php-config "$PHP_PREFIX/bin/php-config" --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext-valgrind" --cc gcc \
+            --configure-args "--enable-numpower --enable-numpower-dev"
+
+      # run-tests.php is copied next to the extension sources by phpize. -m wraps every test in
+      # valgrind; a leak or an error makes the test fail and REPORT_EXIT_STATUS makes the exit code
+      # reflect it.
+      - name: run-tests -m (Valgrind memcheck)
+        env:
+          VALGRIND_OPTS: --leak-check=full --errors-for-leak-kinds=definite,indirect --track-origins=yes
+          REPORT_EXIT_STATUS: '1'
+          NO_INTERACTION: '1'
+          SKIP_ONLINE_TESTS: '1'
+        run: |
+          set -euo pipefail
+          # pcre.jit=0: PCRE2 JIT code gives Valgrind false positives on a PHP built without --with-valgrind.
+          "$PHP_PREFIX/bin/php" -n "$RUNNER_TEMP/ext-valgrind/run-tests.php" -p "$PHP_PREFIX/bin/php" -n \
+            -d pcre.jit=0 \
+            -d "extension=$RUNNER_TEMP/ext-valgrind/modules/numpower.so" \
+            -m -q --show-diff -j"$(nproc)" -g FAIL,BORK,LEAK tests/phpt
+
+      - name: Upload Valgrind logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: valgrind-phpt-logs
+          path: |
+            tests/phpt/**/*.mem
+            tests/phpt/**/*.diff
+            tests/phpt/**/*.out
+            ${{ runner.temp }}/ext-valgrind/build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Zend MM debug environment (poisoning and padding) on release PHP 8.5 and 8.6.
+  # Never combined with --asan.
+  # ---------------------------------------------------------------------------
+  zend-mm-poison-linux:
+    name: zend-mm-poison-linux (${{ matrix.php }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.5', '8.6']
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP ${{ matrix.php }} (release build)
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: gmp, bcmath
+          tools: none
+          coverage: none
+
+      - name: Build the extension
+        run: |
+          set -euo pipefail
+          php -v
+          # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
+          # a branch name that resolves to an older patch release fails here, with the reason.
+          php -n -r 'exit(PHP_VERSION_ID >= ([804 => 80428, 805 => 80513][intdiv(PHP_VERSION_ID, 100)] ?? 0) ? 0 : 1);' || {
+            echo "PHP $(php -n -r 'echo PHP_VERSION;') is below the minimum patch release of its branch (8.4.28, 8.5.13)" >&2
+            exit 1
+          }
+          bash tools/ci/build-ext.sh --php-config "$(command -v php-config)" --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext-mm" --cc gcc-14 \
+            --configure-args "--enable-numpower --enable-numpower-dev"
+
+      - name: phpt with ZEND_MM_DEBUG (JIT off)
+        env:
+          ZEND_MM_DEBUG: poison_alloc=0xa5,poison_free=0x5a,padding=16
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext-mm" \
+            --with-ext gmp --with-ext bcmath --jit off --opcache off --report-dir "$RUNNER_TEMP/phpt-mm"
+
+      - name: Upload phpt failure reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zend-mm-poison-linux-${{ matrix.php }}-phpt
+          path: |
+            ${{ runner.temp }}/phpt-mm
+            ${{ runner.temp }}/ext-mm/build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  zend-mm-poison-windows:
+    name: zend-mm-poison-windows (${{ matrix.php }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.5', '8.6']
+        include:
+          - php: '8.5'
+            runner: windows-2022
+          - php: '8.6'
+            runner: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PHP_BRANCH: ${{ matrix.php }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch official PHP and php-sdk-binary-tools (branch entry, commit pinned)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/dev/fetch-php-windows.ps1 -CacheDir 'C:\np\fetch' -Versions $env:PHP_BRANCH -Ts nts
+          if ($LASTEXITCODE -ne 0) { throw "fetch-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch $env:PHP_SDK_TAG https://github.com/php/php-sdk-binary-tools.git 'C:\np\sdk'
+          if ($LASTEXITCODE -ne 0) { throw 'php-sdk clone failed' }
+          $head = (git -C 'C:\np\sdk' rev-parse HEAD).Trim()
+          if ($head -ne $env:PHP_SDK_COMMIT) { throw "php-sdk commit mismatch: $head" }
+
+      - name: Build the extension against the official devel pack
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $php = Get-ChildItem 'C:\np\fetch\php' -Directory | Where-Object { $_.Name -like '*-nts' } | Select-Object -First 1
+          $devel = Get-ChildItem 'C:\np\fetch\devel' -Directory | Where-Object { $_.Name -like '*-nts' } | Select-Object -First 1
+          if ($null -eq $php -or $null -eq $devel) { throw 'official PHP or devel pack not found' }
+          $ver = $php.Name -replace '-nts$', ''
+          # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
+          # a branch that resolves to an older patch release fails here, with the reason.
+          $floors = @{ '8.4' = '8.4.28'; '8.5' = '8.5.13' }
+          $branch = ($ver -split '\.')[0..1] -join '.'
+          if ($floors.ContainsKey($branch) -and [version]$ver -lt [version]$floors[$branch]) {
+            throw "PHP $ver is below the minimum patch release $($floors[$branch]) of its branch"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_DIR=$($php.FullName)"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_RUN_TESTS=C:\np\fetch\runtests\$ver\run-tests.php"
+          $global:LASTEXITCODE = 0
+          & tools/ci/build-ext-windows.ps1 -Devel $devel.FullName -Php $php.FullName -Sdk 'C:\np\sdk' `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'ext-mm') -Toolset msvc
+          if ($LASTEXITCODE -ne 0) { throw "build-ext-windows.ps1 failed with exit code $LASTEXITCODE" }
+          $dll = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'ext-mm') -Recurse -Filter 'php_numpower.dll' | Select-Object -First 1
+          if ($null -eq $dll) { throw 'php_numpower.dll not found' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "NP_EXT_DLL=$($dll.FullName)"
+
+      - name: phpt with ZEND_MM_DEBUG (JIT off)
+        env:
+          ZEND_MM_DEBUG: poison_alloc=0xa5,poison_free=0x5a,padding=16
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/run-phpt-windows.ps1 -Php "$env:PHP_DIR\php.exe" -RunTests $env:PHP_RUN_TESTS -Ext $env:NP_EXT_DLL `
+            -ExtDir "$env:PHP_DIR\ext" -Jit off -Opcache off -WithExt gmp -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-mm')
+          if ($LASTEXITCODE -ne 0) { throw "run-phpt-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Upload phpt failure reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zend-mm-poison-windows-${{ matrix.php }}-phpt
+          path: |
+            ${{ runner.temp }}\phpt-mm
+            ${{ runner.temp }}\ext-mm\build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Infer Pulse over the analysis preset (ND_ANALYSIS=1, Clang). Advisory: a failure
+  # here never fails the workflow.
+  # ---------------------------------------------------------------------------
+  infer:
+    name: infer (Pulse, advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    continue-on-error: true
+    env:
+      CC: clang
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (no-op when restored from the cache)
+        run: bash tools/ci/install-llvm.sh "$LLVM_VERSION" "$HOME/llvm"
+
+      - name: Save the LLVM cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Put LLVM on PATH
+        run: echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: Download Infer ${{ env.INFER_VERSION }} and verify its sha256
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/infer-dl" "$HOME/infer"
+          asset="infer-linux-x86_64-v${INFER_VERSION}.tar.xz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/infer-dl/$asset" "https://github.com/facebook/infer/releases/download/v${INFER_VERSION}/${asset}"
+          echo "${INFER_SHA256}  $RUNNER_TEMP/infer-dl/$asset" | sha256sum -c -
+          tar -C "$HOME/infer" --strip-components=1 -xJf "$RUNNER_TEMP/infer-dl/$asset"
+          echo "$HOME/infer/bin" >> "$GITHUB_PATH"
+
+      # The compilation database leaves out tests/: the C tests play allocator tricks on purpose and
+      # the negative compile tests must not compile, which stops Infer's capture at the first one.
+      - name: Configure (analysis preset) and write the compilation database
+        run: |
+          set -euo pipefail
+          infer --version
+          cmake --preset analysis
+          jq '[.[] | select(.file | contains("/tests/") | not)]' out/analysis/compile_commands.json > "$RUNNER_TEMP/infer-cdb.json"
+          echo "translation units for Infer: $(jq length "$RUNNER_TEMP/infer-cdb.json")"
+
+      - name: infer run --pulse-only
+        run: |
+          set -euo pipefail
+          infer run --pulse-only --compilation-database "$RUNNER_TEMP/infer-cdb.json" -o "$RUNNER_TEMP/infer-out"
+
+      - name: Upload the Infer report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: infer-report
+          path: |
+            ${{ runner.temp }}/infer-out/report.txt
+            ${{ runner.temp }}/infer-out/report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Spike probe report on every PHP and OS row (tests/spike/run_probe.php; the options
+  # are documented in tests/spike/README.md). Per row: JIT off, function and tracing with
+  # opcache on and opcache off (the runner asserts the JIT state before every mode), every
+  # case also under phpdbg where this PHP has one, and the predicate cost measurement
+  # (release builds). The JSON document and the Markdown summary are uploaded.
+  # The probe runs against PHP builds from setup-php (Unix) and the official PHP and
+  # devel pack (Windows), all release builds.
+  # ---------------------------------------------------------------------------
+  spike-probe-unix:
+    name: spike-probe-unix (${{ matrix.os }} ${{ matrix.php }} ${{ matrix.ts }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        php: ['8.4', '8.5', '8.6']
+        ts: [nts, zts]
+    env:
+      PROBE_ROW: ${{ matrix.os }}-php${{ matrix.php }}-${{ matrix.ts }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP ${{ matrix.php }} (${{ matrix.ts }})
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: gmp
+          tools: none
+          coverage: none
+        env:
+          # A flag, not an input: setup-php reads it from the environment (nts, ts or zts).
+          phpts: ${{ matrix.ts }}
+
+      - name: Build the extension
+        run: |
+          set -euo pipefail
+          php -v
+          # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
+          # a branch name that resolves to an older patch release fails here, with the reason.
+          php -n -r 'exit(PHP_VERSION_ID >= ([804 => 80428, 805 => 80513][intdiv(PHP_VERSION_ID, 100)] ?? 0) ? 0 : 1);' || {
+            echo "PHP $(php -n -r 'echo PHP_VERSION;') is below the minimum patch release of its branch (8.4.28, 8.5.13)" >&2
+            exit 1
+          }
+          bash tools/ci/build-ext.sh --php-config "$(command -v php-config)" --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext-probe" \
+            --configure-args "--enable-numpower --enable-numpower-dev"
+
+      # phpdbg is passed only when it belongs to the PHP under test (same version string);
+      # setup-php does not always put a matching one on PATH.
+      - name: Run the probe (JIT off, function, tracing; opcache on and off; phpdbg; cost)
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/probe"
+          mkdir -p "$out"
+          php_bin="$(php-config --php-binary)"
+          args=(--php "$php_bin" --ext "$RUNNER_TEMP/ext-probe/modules/numpower.so" --ext-dir "$(php-config --extension-dir)"
+                --modes "off,function,tracing,nocache" --cost --out "$out/probe-${PROBE_ROW}.json")
+          want="$("$php_bin" -n -r 'echo PHP_VERSION;')"
+          printf '<?php echo PHP_VERSION;' > "$RUNNER_TEMP/phpdbg-version.php"
+          if command -v phpdbg >/dev/null 2>&1 && [ "$(phpdbg -qrr -n "$RUNNER_TEMP/phpdbg-version.php" 2>/dev/null)" = "$want" ]; then
+            args+=(--phpdbg "$(command -v phpdbg)")
+          else
+            echo "no phpdbg for PHP $want: the phpdbg half of the probe is skipped on this row"
+          fi
+          "$php_bin" -n tests/spike/run_probe.php "${args[@]}" | tee "$out/probe-${PROBE_ROW}.md"
+
+      - name: Upload the probe JSON
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spike-probe-${{ matrix.os }}-php${{ matrix.php }}-${{ matrix.ts }}
+          path: ${{ runner.temp }}/probe
+          if-no-files-found: warn
+          retention-days: 30
+
+  spike-probe-windows:
+    name: spike-probe-windows (${{ matrix.php }} ${{ matrix.ts }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.4', '8.5', '8.6']
+        ts: [nts, ts]
+        include:
+          - php: '8.4'
+            runner: windows-2022
+          - php: '8.5'
+            runner: windows-2022
+          - php: '8.6'
+            runner: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PHP_BRANCH: ${{ matrix.php }}
+      PHP_TS: ${{ matrix.ts }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch official PHP and php-sdk-binary-tools (branch entry, commit pinned)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/dev/fetch-php-windows.ps1 -CacheDir 'C:\np\fetch' -Versions $env:PHP_BRANCH -Ts $env:PHP_TS
+          if ($LASTEXITCODE -ne 0) { throw "fetch-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch $env:PHP_SDK_TAG https://github.com/php/php-sdk-binary-tools.git 'C:\np\sdk'
+          if ($LASTEXITCODE -ne 0) { throw 'php-sdk clone failed' }
+          $head = (git -C 'C:\np\sdk' rev-parse HEAD).Trim()
+          if ($head -ne $env:PHP_SDK_COMMIT) { throw "php-sdk commit mismatch: $head" }
+
+      - name: Build the extension against the official devel pack
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $php = Get-ChildItem 'C:\np\fetch\php' -Directory | Where-Object { $_.Name -like "*-$env:PHP_TS" } | Select-Object -First 1
+          $devel = Get-ChildItem 'C:\np\fetch\devel' -Directory | Where-Object { $_.Name -like "*-$env:PHP_TS" } | Select-Object -First 1
+          if ($null -eq $php -or $null -eq $devel) { throw 'official PHP or devel pack not found' }
+          $ver = $php.Name -replace '-(nts|ts)$', ''
+          # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
+          # a branch that resolves to an older patch release fails here, with the reason.
+          $floors = @{ '8.4' = '8.4.28'; '8.5' = '8.5.13' }
+          $branch = ($ver -split '\.')[0..1] -join '.'
+          if ($floors.ContainsKey($branch) -and [version]$ver -lt [version]$floors[$branch]) {
+            throw "PHP $ver is below the minimum patch release $($floors[$branch]) of its branch"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_DIR=$($php.FullName)"
+          $global:LASTEXITCODE = 0
+          & tools/ci/build-ext-windows.ps1 -Devel $devel.FullName -Php $php.FullName -Sdk 'C:\np\sdk' `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'ext-probe') -Toolset msvc
+          if ($LASTEXITCODE -ne 0) { throw "build-ext-windows.ps1 failed with exit code $LASTEXITCODE" }
+          $dll = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'ext-probe') -Recurse -Filter 'php_numpower.dll' | Select-Object -First 1
+          if ($null -eq $dll) { throw 'php_numpower.dll not found' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "NP_EXT_DLL=$($dll.FullName)"
+
+      - name: Run the probe (JIT off, function, tracing; opcache on and off; phpdbg; cost)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $php = Join-Path $env:PHP_DIR 'php.exe'
+          $dbg = Join-Path $env:PHP_DIR 'phpdbg.exe'
+          $out = Join-Path $env:RUNNER_TEMP 'probe'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $row = "windows-php$env:PHP_BRANCH-$env:PHP_TS"
+          $probeArgs = @('tests\spike\run_probe.php', '--php', $php, '--ext', $env:NP_EXT_DLL, '--ext-dir', (Join-Path $env:PHP_DIR 'ext'),
+            '--modes', 'off,function,tracing,nocache', '--cost', '--out', (Join-Path $out "probe-$row.json"))
+          if (Test-Path -LiteralPath $dbg) { $probeArgs += @('--phpdbg', $dbg) }
+          $global:LASTEXITCODE = 0
+          & $php -n @probeArgs | Tee-Object -FilePath (Join-Path $out "probe-$row.md")
+          if ($LASTEXITCODE -ne 0) { throw "run_probe.php failed with exit code $LASTEXITCODE" }
+
+      - name: Upload the probe JSON
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spike-probe-windows-php${{ matrix.php }}-${{ matrix.ts }}
+          path: ${{ runner.temp }}\probe
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Minimum PHP patch release (docs/spec/binding.md#version-gates). The extension is built against
+  # the newest release of the branch (the build's own load check proves that it starts there) and
+  # then loaded into the last archived release below the floor: the load must fail with the
+  # version message and the engine's own "Unable to start" line, the script must not run, and
+  # php -m must not list the module.
+  #
+  # The php 8.3 row proves that an unsupported branch does not load either. The DLL is built for
+  # the newest 8.4 (build: '8.4'; its floor is the 8.4 floor) and loaded into the official PHP 8.3.37
+  # NTS build. The module cannot refuse 8.3 with a message of its own: the engine stops an
+  # 8.4 DLL before the module's startup code runs. That step asserts what the job can show.
+  # ---------------------------------------------------------------------------
+  version-floor-refusal:
+    name: version-floor-refusal (php ${{ matrix.php }})
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { php: '8.4', build: '8.4', floor: '8.4.28', below: '8.4.27' }
+          - { php: '8.5', build: '8.5', floor: '8.5.13', below: '8.5.12' }
+          - { php: '8.3', build: '8.4', floor: '8.4.28', below: '8.3.37' }
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # The branch whose newest release the DLL is built against (not the release that refuses it).
+      PHP_BRANCH: ${{ matrix.build }}
+      PHP_FLOOR: ${{ matrix.floor }}
+      PHP_BELOW: ${{ matrix.below }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the newest release of the branch and the older release that must refuse it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/dev/fetch-php-windows.ps1 -CacheDir 'C:\np\fetch' -Versions $env:PHP_BRANCH -Ts nts -PreFix $env:PHP_BELOW
+          if ($LASTEXITCODE -ne 0) { throw "fetch-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch $env:PHP_SDK_TAG https://github.com/php/php-sdk-binary-tools.git 'C:\np\sdk'
+          if ($LASTEXITCODE -ne 0) { throw 'php-sdk clone failed' }
+          $head = (git -C 'C:\np\sdk' rev-parse HEAD).Trim()
+          if ($head -ne $env:PHP_SDK_COMMIT) { throw "php-sdk commit mismatch: $head" }
+
+      - name: Build the extension against the newest release (the load check runs there)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $below = "$($env:PHP_BELOW)-nts"
+          $php = Get-ChildItem 'C:\np\fetch\php' -Directory | Where-Object { $_.Name -ne $below -and $_.Name -like "$($env:PHP_BRANCH).*-nts" } | Select-Object -First 1
+          if ($null -eq $php) { throw 'the official PHP of the branch was not found' }
+          $devel = Join-Path 'C:\np\fetch\devel' $php.Name
+          if (-not (Test-Path -LiteralPath $devel)) { throw 'the devel pack of the branch was not found' }
+          $ver = $php.Name -replace '-nts$', ''
+          if ([version]$ver -lt [version]$env:PHP_FLOOR) { throw "PHP $ver is below the minimum patch release $($env:PHP_FLOOR) of its branch" }
+          $global:LASTEXITCODE = 0
+          & tools/ci/build-ext-windows.ps1 -Devel $devel -Php $php.FullName -Sdk 'C:\np\sdk' `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'ext-floor') -Toolset msvc
+          if ($LASTEXITCODE -ne 0) { throw "build-ext-windows.ps1 failed with exit code $LASTEXITCODE" }
+          $dll = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'ext-floor') -Recurse -Filter 'php_numpower.dll' | Select-Object -First 1
+          if ($null -eq $dll) { throw 'php_numpower.dll not found' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "NP_EXT_DLL=$($dll.FullName)"
+
+      - name: The release below the floor refuses to load the extension
+        if: matrix.php != '8.3'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "C:\np\fetch\php\$($env:PHP_BELOW)-nts"
+          $php = Join-Path $dir 'php.exe'
+          if (-not (Test-Path -LiteralPath $php)) { throw "PHP $($env:PHP_BELOW) was not fetched" }
+          $load = @('-n', '-d', "extension_dir=$dir\ext", '-d', "extension=$($env:NP_EXT_DLL)")
+
+          # PHP writes startup errors to both streams: read both and do not let the shell stop on them.
+          $ErrorActionPreference = 'Continue'
+          $out = & $php @load -r "echo 'SCRIPT-RAN';" 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          $mods = & $php @load -m 2>&1 | ForEach-Object { "$_" }
+          $modsCode = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+
+          $text = $out -join "`n"
+          Write-Host $text
+          Write-Host "exit code: $code"
+          if ($code -eq 0) { throw 'the extension loaded into a release below the floor' }
+          if ($text -match 'SCRIPT-RAN') { throw 'the script ran although the module should have been refused' }
+          $want = "NumPower requires PHP $($env:PHP_FLOOR) or later on the"
+          if (-not $text.Contains($want)) { throw "the output does not contain: $want" }
+          if (-not $text.Contains("but PHP $($env:PHP_BELOW) is running")) { throw 'the message does not name the running version' }
+          if (-not $text.Contains('Unable to start numpower module')) { throw 'the engine did not report the failed start' }
+          Write-Host "php -m exit code: $modsCode"
+          if (($mods -join "`n") -match '(?m)^numpower\s*$') { throw 'php -m lists the module that was refused' }
+
+      # PHP 8.3 is not supported. The engine refuses the DLL built for 8.4 before the module's own
+      # startup code can run. On Windows the loader normally rejects it first: the DLL imports
+      # engine functions that the 8.3 php8.dll does not export (zend_register_internal_class_with_flags,
+      # which is new in 8.4), and PHP reports "Unable to load dynamic library". A build that did
+      # import only symbols present in both would meet the module API check instead ("Unable to
+      # initialize module", "Module compiled with module API="). Both are startup warnings, so PHP
+      # still runs the script and exits with 0: the assertions are the 8.3.37 version, one of the two
+      # engine messages, and that the module is absent (extension_loaded() and php -m). The
+      # loader's own text is localised, so it is not matched.
+      - name: PHP 8.3 does not load the extension built for 8.4
+        if: matrix.php == '8.3'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "C:\np\fetch\php\$($env:PHP_BELOW)-nts"
+          $php = Join-Path $dir 'php.exe'
+          if (-not (Test-Path -LiteralPath $php)) { throw "PHP $($env:PHP_BELOW) was not fetched" }
+          if (-not (Test-Path -LiteralPath $env:NP_EXT_DLL)) { throw 'the extension DLL was not built' }
+          $load = @('-n', '-d', "extension_dir=$dir\ext", '-d', "extension=$($env:NP_EXT_DLL)")
+
+          # PHP writes startup warnings to both streams: read both and do not let the shell stop on them.
+          $ErrorActionPreference = 'Continue'
+          $ver = (& $php -n -r 'echo PHP_VERSION;' 2>&1 | ForEach-Object { "$_" }) -join ''
+          $out = & $php @load -r "echo extension_loaded('numpower') ? 'MODULE-LOADED' : 'MODULE-ABSENT';" 2>&1 | ForEach-Object { "$_" }
+          $code = $LASTEXITCODE
+          $mods = & $php @load -m 2>&1 | ForEach-Object { "$_" }
+          $modsCode = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+
+          $text = $out -join "`n"
+          Write-Host $text
+          Write-Host "PHP $ver, exit code: $code"
+          if ($ver -ne $env:PHP_BELOW) { throw "expected PHP $($env:PHP_BELOW), the fetched build reports $ver" }
+          if ($text.Contains('MODULE-LOADED')) { throw 'the extension built for 8.4 loaded into PHP 8.3' }
+          if (-not $text.Contains('MODULE-ABSENT')) { throw 'the check script did not run' }
+          if (-not ($text.Contains('Unable to load dynamic library') -or $text.Contains('Unable to initialize module'))) {
+            throw 'the engine did not report a failed module load'
+          }
+          Write-Host "php -m exit code: $modsCode"
+          if (($mods -join "`n") -match '(?m)^numpower\s*$') { throw 'php -m lists the module that was refused' }
+          # The assertions above are the verdict, not the exit code of the last php run.
+          $global:LASTEXITCODE = 0
+
+  # ---------------------------------------------------------------------------
+  # Xdebug and PCOV handler probe (open check S5): which user opcode handlers they install
+  # next to ours. One run_probe.php run per tool setting, case user_handlers only, JIT off
+  # (and opcache off). The modes that would otherwise look for a debugger client run with
+  # xdebug.start_with_request=no; profile and trace start with the request. --keep-going: the
+  # tools may print notices of their own, and the point of the row is the JSON.
+  # ---------------------------------------------------------------------------
+  handler-probe:
+    name: handler-probe (${{ matrix.driver }} ${{ matrix.php }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.4', '8.5', '8.6']
+        driver: [xdebug, pcov]
+    env:
+      PHP_BRANCH: ${{ matrix.php }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP ${{ matrix.php }} with ${{ matrix.driver }}
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          tools: none
+          coverage: ${{ matrix.driver }}
+        env:
+          # A driver that cannot be installed for this PHP must fail the row, not skip the probe.
+          fail-fast: 'true'
+
+      - name: Check that the driver is loaded
+        env:
+          DRIVER: ${{ matrix.driver }}
+        run: |
+          set -euo pipefail
+          php -m | grep -i -x "$DRIVER"
+
+      - name: Build the extension
+        run: |
+          set -euo pipefail
+          php -v
+          # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
+          # a branch name that resolves to an older patch release fails here, with the reason.
+          php -n -r 'exit(PHP_VERSION_ID >= ([804 => 80428, 805 => 80513][intdiv(PHP_VERSION_ID, 100)] ?? 0) ? 0 : 1);' || {
+            echo "PHP $(php -n -r 'echo PHP_VERSION;') is below the minimum patch release of its branch (8.4.28, 8.5.13)" >&2
+            exit 1
+          }
+          mkdir -p "$RUNNER_TEMP/handler-probe" "$RUNNER_TEMP/xdebug-out"
+          bash tools/ci/build-ext.sh --php-config "$(command -v php-config)" --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext-handlers" --cc gcc-14 \
+            --configure-args "--enable-numpower --enable-numpower-dev"
+
+      - name: Xdebug mode develop
+        if: matrix.driver == 'xdebug'
+        run: |
+          set -euo pipefail
+          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+            --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
+            --extra-ini "zend_extension=xdebug,xdebug.mode=develop,xdebug.start_with_request=no" \
+            --out "$RUNNER_TEMP/handler-probe/handlers-xdebug-develop-php${PHP_BRANCH}.json"
+
+      - name: Xdebug mode coverage
+        if: matrix.driver == 'xdebug'
+        run: |
+          set -euo pipefail
+          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+            --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
+            --extra-ini "zend_extension=xdebug,xdebug.mode=coverage,xdebug.start_with_request=no" \
+            --out "$RUNNER_TEMP/handler-probe/handlers-xdebug-coverage-php${PHP_BRANCH}.json"
+
+      - name: Xdebug mode debug
+        if: matrix.driver == 'xdebug'
+        run: |
+          set -euo pipefail
+          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+            --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
+            --extra-ini "zend_extension=xdebug,xdebug.mode=debug,xdebug.start_with_request=no" \
+            --out "$RUNNER_TEMP/handler-probe/handlers-xdebug-debug-php${PHP_BRANCH}.json"
+
+      - name: Xdebug mode profile
+        if: matrix.driver == 'xdebug'
+        run: |
+          set -euo pipefail
+          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+            --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
+            --extra-ini "zend_extension=xdebug,xdebug.mode=profile,xdebug.start_with_request=yes,xdebug.output_dir=$RUNNER_TEMP/xdebug-out" \
+            --out "$RUNNER_TEMP/handler-probe/handlers-xdebug-profile-php${PHP_BRANCH}.json"
+
+      - name: Xdebug mode trace
+        if: matrix.driver == 'xdebug'
+        run: |
+          set -euo pipefail
+          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+            --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
+            --extra-ini "zend_extension=xdebug,xdebug.mode=trace,xdebug.start_with_request=yes,xdebug.output_dir=$RUNNER_TEMP/xdebug-out" \
+            --out "$RUNNER_TEMP/handler-probe/handlers-xdebug-trace-php${PHP_BRANCH}.json"
+
+      - name: PCOV
+        if: matrix.driver == 'pcov'
+        run: |
+          set -euo pipefail
+          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+            --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
+            --extra-ini "extension=pcov,pcov.enabled=1,pcov.directory=$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/handler-probe/handlers-pcov-php${PHP_BRANCH}.json"
+
+      - name: Upload the probe JSON
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: handler-probe-${{ matrix.driver }}-php${{ matrix.php }}
+          path: ${{ runner.temp }}/handler-probe
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # The hardened variants of the extension (--enable-numpower-hardening).
+  # ---------------------------------------------------------------------------
+  hardened-ext-linux:
+    name: hardened-ext-linux (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc-14, clang]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        if: matrix.cc == 'clang'
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (no-op when restored from the cache)
+        if: matrix.cc == 'clang'
+        run: bash tools/ci/install-llvm.sh "$LLVM_VERSION" "$HOME/llvm"
+
+      - name: Save the LLVM cache
+        if: matrix.cc == 'clang' && steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Put LLVM on PATH
+        if: matrix.cc == 'clang'
+        run: echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: Set up PHP 8.6
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: '8.6'
+          extensions: gmp, bcmath
+          tools: none
+          coverage: none
+
+      - name: Build the extension (--enable-numpower-hardening)
+        env:
+          CC_NAME: ${{ matrix.cc }}
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-ext.sh --php-config "$(command -v php-config)" --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext-hardened" --cc "$CC_NAME" \
+            --configure-args "--enable-numpower --enable-numpower-dev --enable-numpower-hardening"
+
+      - name: phpt (JIT off, opcache off)
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext-hardened" \
+            --with-ext gmp --with-ext bcmath --jit off --opcache off --report-dir "$RUNNER_TEMP/phpt-off"
+
+      - name: phpt (JIT tracing, opcache on)
+        run: |
+          set -euo pipefail
+          bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext-hardened" \
+            --with-ext gmp --with-ext bcmath --jit tracing --opcache on --report-dir "$RUNNER_TEMP/phpt-tracing"
+
+      - name: Upload phpt failure reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hardened-ext-linux-${{ matrix.cc }}-phpt
+          path: |
+            ${{ runner.temp }}/phpt-off
+            ${{ runner.temp }}/phpt-tracing
+            ${{ runner.temp }}/ext-hardened/build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  hardened-ext-windows:
+    name: hardened-ext-windows (8.6 nts)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PHP_BRANCH: '8.6'
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch official PHP and php-sdk-binary-tools (branch entry, commit pinned)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/dev/fetch-php-windows.ps1 -CacheDir 'C:\np\fetch' -Versions $env:PHP_BRANCH -Ts nts
+          if ($LASTEXITCODE -ne 0) { throw "fetch-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch $env:PHP_SDK_TAG https://github.com/php/php-sdk-binary-tools.git 'C:\np\sdk'
+          if ($LASTEXITCODE -ne 0) { throw 'php-sdk clone failed' }
+          $head = (git -C 'C:\np\sdk' rev-parse HEAD).Trim()
+          if ($head -ne $env:PHP_SDK_COMMIT) { throw "php-sdk commit mismatch: $head" }
+
+      - name: Build the extension (--enable-numpower-hardening)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $php = Get-ChildItem 'C:\np\fetch\php' -Directory | Where-Object { $_.Name -like '*-nts' } | Select-Object -First 1
+          $devel = Get-ChildItem 'C:\np\fetch\devel' -Directory | Where-Object { $_.Name -like '*-nts' } | Select-Object -First 1
+          if ($null -eq $php -or $null -eq $devel) { throw 'official PHP or devel pack not found' }
+          $ver = $php.Name -replace '-nts$', ''
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_DIR=$($php.FullName)"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PHP_RUN_TESTS=C:\np\fetch\runtests\$ver\run-tests.php"
+          $global:LASTEXITCODE = 0
+          & tools/ci/build-ext-windows.ps1 -Devel $devel.FullName -Php $php.FullName -Sdk 'C:\np\sdk' `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'ext-hardened') -Toolset msvc `
+            -ConfigureArgs '--enable-numpower=shared --enable-numpower-dev --enable-numpower-hardening'
+          if ($LASTEXITCODE -ne 0) { throw "build-ext-windows.ps1 failed with exit code $LASTEXITCODE" }
+          $dll = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'ext-hardened') -Recurse -Filter 'php_numpower.dll' | Select-Object -First 1
+          if ($null -eq $dll) { throw 'php_numpower.dll not found' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "NP_EXT_DLL=$($dll.FullName)"
+
+      - name: phpt (JIT off, opcache off)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/run-phpt-windows.ps1 -Php "$env:PHP_DIR\php.exe" -RunTests $env:PHP_RUN_TESTS -Ext $env:NP_EXT_DLL `
+            -ExtDir "$env:PHP_DIR\ext" -Jit off -Opcache off -WithExt gmp -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-off')
+          if ($LASTEXITCODE -ne 0) { throw "run-phpt-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: phpt (JIT tracing, opcache on)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/run-phpt-windows.ps1 -Php "$env:PHP_DIR\php.exe" -RunTests $env:PHP_RUN_TESTS -Ext $env:NP_EXT_DLL `
+            -ExtDir "$env:PHP_DIR\ext" -Jit tracing -Opcache on -WithExt gmp -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-tracing')
+          if ($LASTEXITCODE -ne 0) { throw "run-phpt-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Upload phpt failure reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hardened-ext-windows-phpt
+          path: |
+            ${{ runner.temp }}\phpt-off
+            ${{ runner.temp }}\phpt-tracing
+            ${{ runner.temp }}\ext-hardened\build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Failure report: one issue per failing nightly, with the run URL and the
+  # failed job names and nothing else. Advisory jobs (infer) never get here.
+  # ---------------------------------------------------------------------------
+  report-failure:
+    name: report-failure
+    if: failure()
+    needs:
+      - debug-linux
+      - debug-windows
+      - debug-macos
+      - asan-linux
+      - asan-windows
+      - core-presets-nightly
+      - valgrind-phpt
+      - zend-mm-poison-linux
+      - zend-mm-poison-windows
+      - infer
+      - spike-probe-unix
+      - spike-probe-windows
+      - version-floor-refusal
+      - handler-probe
+      - hardened-ext-linux
+      - hardened-ext-windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open the nightly failure issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        with:
+          script: |
+            const needs = JSON.parse(process.env.NEEDS_JSON);
+            const failed = Object.keys(needs).filter((name) => needs[name].result === 'failure');
+            const date = new Date().toISOString().slice(0, 10);
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              `Run: ${runUrl}`,
+              '',
+              'Failed jobs:',
+              ...failed.map((name) => `- ${name}`),
+            ].join('\n');
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `Nightly failure ${date}`,
+              body,
+            });

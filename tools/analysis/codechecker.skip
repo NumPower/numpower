@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#static-analysis
+# References: CodeChecker documentation (analyze --ignore, skip file format)
+#
+# Files that CodeChecker does not analyse (CodeChecker analyze ... --ignore tools/analysis/codechecker.skip).
+# The C tests play allocator tricks on purpose, and the negative compile tests (tests/c/negative)
+# are translation units that must not compile, so they fail the analysis of the compilation
+# database. The product code is src/core and src/kernels (and the amalgamation of
+# tools/analysis/nd_core_all.c).
+-*/tests/*

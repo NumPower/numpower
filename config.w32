@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 The NumPower contributors
+// Provenance: original        Spec: docs/spec/build.md#build-options
+// References: php-src win32/build/confutils.js (BSD-3-Clause, read only; EXTENSION, ADD_SOURCES, ADD_FLAG
+//   and the per-directory CFLAGS_BD_* variables); MSVC and clang-cl command-line documentation
+//
+// Windows build of the numpower extension (phpize mode, cl or clang-cl).
+//
+// Flag layout. confutils compiles every source directory with
+//     $(CC) $(CFLAGS_NUMPOWER_OBJ) $(CFLAGS) $(CFLAGS_BD_<DIR>) /c ...
+// so flags in CFLAGS_NUMPOWER come BEFORE the PHP build's CFLAGS and flags in the
+// per-directory CFLAGS_BD_<DIR> variable come AFTER them and win. Everything that must
+// override the PHP build (warning levels, /we4995 against its /wd4995, the ISA flag,
+// the ZEND_DEBUG=1 define) therefore goes through the per-directory variables.
+//
+// ZEND_DEBUG. The devel pack of a sanitizer PHP configures extensions with /D ZEND_DEBUG=0 /D NDEBUG
+// /D NDebug while its engine runs with ZEND_DEBUG=1. A /U that follows such a /D makes cl print
+// D9025 ("overriding ... with ...") for every translation unit. In a phpize build the extension is the only
+// thing the Makefile compiles, so --enable-numpower-zend-debug removes those three defines from CFLAGS
+// and the per-directory flags only add /D ZEND_DEBUG=1. In-tree builds share CFLAGS with all of PHP and
+// keep the /U override (and its notices).
+//
+// Sources: EXTENSION takes the first binding file (given relative to the extension
+// directory); every other directory is added with one ADD_SOURCES call, so every
+// directory has its own CFLAGS_BD_* variable (see np_bd_name).
+
+ARG_ENABLE("numpower", "Enable the numpower extension", "no");
+ARG_ENABLE("numpower-dev", "Treat warnings as errors on numpower sources (/WX)", "no");
+ARG_ENABLE("numpower-debug", "Build numpower with ND_DEBUG=1", "no");
+ARG_ENABLE("numpower-hardening", "Build numpower with ND_HARDENED=1", "no");
+ARG_ENABLE("numpower-asan", "Build numpower with the MSVC AddressSanitizer", "no");
+ARG_ENABLE("numpower-zend-debug", "Force ZEND_DEBUG=1 on numpower sources", "no");
+
+// Mangled name of the per-directory flag variable, exactly as confutils derives it:
+// the build directory with backslash, slash, dot and dash replaced by underscore, in upper case.
+function np_bd_name(reldir)
+{
+	var d = reldir;
+	if (!MODE_PHPIZE && configure_module_dirname) {
+		d = configure_module_dirname + "\\" + reldir;
+	}
+	return "CFLAGS_BD_" + d.replace(/[\\\/.\-]/g, "_").toUpperCase();
+}
+
+// Compile a small translation unit with the given flags. The compiler is taken to accept the source and the
+// flags when it prints nothing: a flag it does not know is reported through a command-line warning or error
+// (cl: D8xxx/D9xxx, clang-cl: warning: or error:).
+function np_compile_ok(source_lines, flags)
+{
+	var base = FSO.GetSpecialFolder(2) + "\\" + FSO.GetTempName().replace(/\.tmp$/i, "");
+	var f = FSO.CreateTextFile(base + ".c", true);
+	for (var li = 0; li < source_lines.length; li++) {
+		f.WriteLine(source_lines[li]);
+	}
+	f.Close();
+	var out = execute('cmd /c ""' + PHP_CL + '" /nologo /c /Fo"' + base + '.obj" ' + flags + ' "' + base + '.c" 2>&1"');
+	var names = [base + ".c", base + ".obj"];
+	for (var i = 0; i < names.length; i++) {
+		if (FSO.FileExists(names[i])) {
+			FSO.DeleteFile(names[i], true);
+		}
+	}
+	return !/\bD[89][0-9][0-9][0-9]\b|\berror\b|\bwarning\b/i.test(out);
+}
+
+function np_flag_accepted(flag)
+{
+	return np_compile_ok(["int nd_probe_unit(void);", "int nd_probe_unit(void) { return 0; }"], flag);
+}
+
+if (PHP_NUMPOWER != "no") {
+	// PHP 8.3 and older are not supported (docs/spec/binding.md#version-gates). In phpize mode the devel pack
+	// defines PHP_VERSION (the major number), PHP_MINOR_VERSION and PHP_RELEASE_VERSION. The patch-release
+	// floors of the 8.4 and 8.5 branches are enforced when the module starts, not here.
+	if (PHP_VERSION < 8 || (PHP_VERSION == 8 && PHP_MINOR_VERSION < 4)) {
+		ERROR("numpower needs PHP 8.4.28 or later, but this build is configured for PHP " + PHP_VERSION + "."
+			+ PHP_MINOR_VERSION + "." + PHP_RELEASE_VERSION + ": PHP 8.3 and older are not supported");
+	}
+
+	var np_dev = (PHP_NUMPOWER_DEV == "yes");
+	var np_asan = (PHP_NUMPOWER_ASAN == "yes");
+	var np_zend_debug = (PHP_NUMPOWER_ZEND_DEBUG == "yes");
+	var np_arch = TARGET_ARCH.toLowerCase();
+	var np_x64 = (np_arch == "x64");
+	var np_arm64 = (np_arch == "arm64");
+
+	if (!np_x64 && !np_arm64) {
+		ERROR("numpower: the target architecture " + TARGET_ARCH + " has no kernel tier (x64 and arm64 are supported)");
+	}
+
+	// Warning set of build.md#warnings, spelled for the toolset in use.
+	var np_warn = "";
+	var np_fp = "/fp:precise";
+	var np_std = "/std:c11 /Zc:preprocessor /utf-8";
+	var np_malloc_dealloc = 0;
+	var np_clang_core = "";
+	var np_clang_pedantic = "";
+	if (CLANG_TOOLSET) {
+		// confutils adds this define only for cl; the cl-built devel packs lack
+		// PHP_HAVE_BUILTIN_SADDLL_OVERFLOW, so zend_operators.h needs <intsafe.h>'s LongLongAdd under clang-cl too.
+		ADD_FLAG("CFLAGS_NUMPOWER", "/DENABLE_INTSAFE_SIGNED_FUNCTIONS");
+		// /fp:precise alone leaves clang at -ffp-contract=on (FMA contraction inside a statement); the explicit
+		// option wins, and the driver then reports the override, which /WX would turn into an error.
+		np_fp += " /clang:-ffp-contract=off -Wno-overriding-option";
+		if (!np_flag_accepted(np_fp + " /WX")) {
+			ERROR("numpower: clang-cl does not accept " + np_fp + ", which the floating-point policy requires");
+		}
+		np_std = "/std:c11 /utf-8";
+		// The phpize scripts of PHP 8.4 pass cl-only options (/Fp /FR /LD) to every compile; clang-cl ignores
+		// them, and /WX turns "argument unused during compilation" into an error. This concerns the command
+		// line only, no source diagnostic is affected.
+		if (PHP_VERSION == 8 && PHP_MINOR_VERSION == 4) {
+			np_std += " -Wno-unused-command-line-argument";
+		}
+		np_warn = "/W4 /we4995";
+		// Debug and dev builds fill automatic variables with a pattern where clang-cl accepts it.
+		if ((np_dev || PHP_NUMPOWER_DEBUG == "yes") && np_flag_accepted("/clang:-ftrivial-auto-var-init=pattern")) {
+			np_std += " /clang:-ftrivial-auto-var-init=pattern";
+		}
+		// attribute malloc with a deallocator: 1 only when clang-cl takes it without a diagnostic under -Werror.
+		if (np_compile_ok(["#include <stdlib.h>", "void nd_probe_release(void *p);", "void nd_probe_release(void *p) { free(p); }",
+				"__attribute__((malloc(nd_probe_release, 1))) void *nd_probe_acquire(void);",
+				"void *nd_probe_acquire(void) { return malloc(16); }"], "/WX")) {
+			np_malloc_dealloc = 1;
+		}
+		var np_clang_names = ["-Wall", "-Wextra", "-Wconversion", "-Wsign-conversion", "-Wdouble-promotion",
+			"-Wshadow", "-Wundef", "-Wvla", "-Wcast-qual", "-Wstrict-prototypes", "-Wmissing-prototypes",
+			"-Wformat=2", "-Wimplicit-fallthrough", "-Wframe-larger-than=16384", "-Werror=implicit",
+			"-Werror=incompatible-pointer-types", "-Werror=int-conversion", "-Werror=return-type",
+			"-Werror=jump-misses-init", "-Wthread-safety", "-Wconditional-uninitialized",
+			"-Wcast-function-type-strict"];
+		for (var ci = 0; ci < np_clang_names.length; ci++) {
+			if (np_flag_accepted("/clang:" + np_clang_names[ci])) {
+				np_clang_core += " /clang:" + np_clang_names[ci];
+			}
+		}
+		if (np_flag_accepted("/clang:-Wpedantic")) {
+			np_clang_pedantic = " /clang:-Wpedantic";
+		}
+	} else {
+		np_warn = "/W4 /we4013 /we4020 /we4047 /we4090 /we4133 /we4533 /we4700 /we4701 /we4703 /we4995";
+	}
+	if (np_dev) {
+		np_warn += " /WX";
+	}
+
+	// Build macros: 0 or 1 on every translation unit.
+	var np_isa = {v2: 0, v3: 0, v4: 0, a64: 0};
+	var np_tier_flag = {v2: "", v3: "", v4: ""};
+	if (np_x64) {
+		var np_candidates = CLANG_TOOLSET
+			? {v2: "/clang:-march=x86-64-v2", v3: "/clang:-march=x86-64-v3", v4: "/clang:-march=x86-64-v4"}
+			: {v2: "/arch:SSE4.2", v3: "/arch:AVX2", v4: "/arch:AVX512"};
+		var np_tiers = ["v2", "v3", "v4"];
+		for (var ti = 0; ti < np_tiers.length; ti++) {
+			var tk = np_tiers[ti];
+			if (np_flag_accepted(np_candidates[tk])) {
+				np_isa[tk] = 1;
+				np_tier_flag[tk] = np_candidates[tk];
+			} else {
+				STDOUT.WriteLine("  numpower: the compiler rejects " + np_candidates[tk] + ", so the x86-64-" + tk + " kernel tier is not built");
+			}
+		}
+	} else {
+		np_isa.a64 = 1;
+	}
+
+	var np_defs = "/DND_DEBUG=" + (PHP_NUMPOWER_DEBUG == "yes" ? "1" : "0")
+		+ " /DND_HARDENED=" + (PHP_NUMPOWER_HARDENING == "yes" ? "1" : "0")
+		+ " /DND_ANALYSIS=0 /DND_HAVE_ATTR_MALLOC_DEALLOC=" + np_malloc_dealloc
+		+ " /DND_HAVE_ISA_X86_64_V2=" + np_isa.v2
+		+ " /DND_HAVE_ISA_X86_64_V3=" + np_isa.v3
+		+ " /DND_HAVE_ISA_X86_64_V4=" + np_isa.v4
+		+ " /DND_HAVE_ISA_AARCH64=" + np_isa.a64;
+
+	var np_cflags = "/DZEND_ENABLE_STATIC_TSRMLS_CACHE=1 " + np_std + " " + np_fp + " " + np_defs;
+	if (np_asan) {
+		np_cflags += " /fsanitize=address /Zi";
+	}
+
+	EXTENSION("numpower", "src\\php\\module.c", PHP_NUMPOWER_SHARED, np_cflags);
+
+	if (np_asan) {
+		ADD_FLAG("LDFLAGS_NUMPOWER", "/DEBUG");
+	}
+
+	// ZEND_DEBUG=1 and no NDEBUG on every translation unit (see the header comment). The per-directory flags
+	// below start with an override of whatever CFLAGS still defines; a phpize build removes those defines
+	// first, so that the flags then contain no override at all.
+	var np_zend_debug_flags = "";
+	if (np_zend_debug) {
+		var np_inherited_g = /(?:^|\s)[\/\-]D\s*(?:ZEND_DEBUG=0|NDEBUG|NDebug)(?=\s|$)/g;
+		var np_inherited = /(?:^|\s)[\/\-]D\s*(?:ZEND_DEBUG=0|NDEBUG|NDebug)(?=\s|$)/;
+		np_zend_debug_flags = " /D ZEND_DEBUG=1 /U NDEBUG /U NDebug";
+		if (MODE_PHPIZE && configure_subst.Exists("CFLAGS")) {
+			configure_subst.Item("CFLAGS") = configure_subst.Item("CFLAGS").replace(np_inherited_g, "").replace(/^\s+|\s+$/g, "");
+		}
+		if (np_inherited.test(configure_subst.Exists("CFLAGS") ? configure_subst.Item("CFLAGS") : "")) {
+			np_zend_debug_flags = " /U ZEND_DEBUG /D ZEND_DEBUG=1 /U NDEBUG /U NDebug";
+		}
+	}
+
+	// Directory table: [directory, sources, group, per-directory ISA flag]
+	// group "core" gets /sdl and the core warning set, "binding" gets the PHP headers as external headers.
+	var np_table = [
+		["src\\php", "module.c", "binding", ""],
+		["src\\php\\spike", "spike_object.c spike_alloc.c spike_ops.c spike_probe.c", "binding", ""],
+		["src\\core", "nd_platform.c dispatch.c", "core", ""]
+	];
+	if (np_x64) {
+		np_table.push(["src\\kernels\\x86_64", "nd_kern_x86_64.c", "core", ""]);
+		if (np_isa.v2) { np_table.push(["src\\kernels\\x86_64_v2", "nd_kern_x86_64_v2.c", "core", np_tier_flag.v2]); }
+		if (np_isa.v3) { np_table.push(["src\\kernels\\x86_64_v3", "nd_kern_x86_64_v3.c", "core", np_tier_flag.v3]); }
+		if (np_isa.v4) { np_table.push(["src\\kernels\\x86_64_v4", "nd_kern_x86_64_v4.c", "core", np_tier_flag.v4]); }
+	} else {
+		np_table.push(["src\\kernels\\aarch64", "nd_kern_aarch64.c", "core", ""]);
+	}
+
+	// PHP headers are external headers on binding directories: their warnings are not ours.
+	// cl matches the root as a prefix of every header path; clang-cl turns each /external:I into a system
+	// directory, so the include directories that the PHP build passes with /I are listed one by one.
+	var np_external = '/external:W0 /external:I "' + PHP_DIR + '\\include"';
+	if (CLANG_TOOLSET) {
+		var np_subs = ["main", "Zend", "TSRM", "ext"];
+		for (var si = 0; si < np_subs.length; si++) {
+			np_external += ' /external:I "' + PHP_DIR + '\\include\\' + np_subs[si] + '"';
+		}
+	}
+
+	for (var di = 0; di < np_table.length; di++) {
+		var np_dir = np_table[di][0];
+		var np_files = np_table[di][1];
+		var np_group = np_table[di][2];
+		var np_isa_flag = np_table[di][3];
+		var np_var = np_bd_name(np_dir);
+
+		// The directory is part of every file name and ADD_SOURCES gets the extension directory itself. The
+		// 8.4 phpize scripts do not turn a source directory argument into a build directory of its own: the
+		// objects of such a call land in the build root and the per-directory variable is named CFLAGS_BD_.
+		if (np_dir != "src\\php") {
+			var np_list = np_files.split(" ");
+			for (var fi = 0; fi < np_list.length; fi++) {
+				np_list[fi] = np_dir + "\\" + np_list[fi];
+			}
+			ADD_SOURCES(configure_module_dirname, np_list.join(" "), "numpower");
+		}
+
+		var np_flags = np_warn;
+		if (np_group == "core") {
+			if (CLANG_TOOLSET) {
+				np_flags += np_clang_core + np_clang_pedantic;
+			} else {
+				np_flags += " /sdl";
+			}
+		} else {
+			if (CLANG_TOOLSET) {
+				np_flags += np_clang_core;
+			}
+			np_flags += " " + np_external;
+			// PHP 8.4 headers: zend_portability.h picks "typedef max_align_t zend_max_align_t" whenever
+			// __STDC_VERSION__ >= 201112L (which /std:c11 defines), but the MSVC headers declare no max_align_t
+			// in C mode (clang-cl gets one from clang's stddef.h). PHP 8.5 and later skip that branch on
+			// Windows. double has the alignment of the union that the fallback branch builds (8 bytes).
+			if (!CLANG_TOOLSET && PHP_VERSION == 8 && PHP_MINOR_VERSION == 4) {
+				np_flags += " /D max_align_t=double";
+			}
+		}
+		if (np_isa_flag) {
+			np_flags += " " + np_isa_flag;
+		}
+		np_flags += np_zend_debug_flags;
+		ADD_FLAG(np_var, np_flags);
+	}
+}

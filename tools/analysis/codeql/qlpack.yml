@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#static-analysis
+# References: CodeQL documentation (QL pack structure and qlpack.yml, customizing library models for
+#             C and C++, data extensions)
+#
+# NumPower's CodeQL query pack: the custom queries of the static-analysis gate. Run in CI only
+# (.github/workflows/static.yml, job codeql); codeql-config.yml selects this pack and the
+# security-and-quality suite.
+#
+# The dependency is pinned to the library version that ships with the pinned CodeQL CLI of the CI
+# job (CLI 2.27.7 bundles codeql/cpp-all 12.4.2). A newer CLI that bundles another version
+# downloads the pinned one; raise this pin together with the CLI, never by itself.
+name: numpower/queries
+version: 0.1.0
+description: Custom queries for the NumPower core (raw allocation outside the platform layer)
+dependencies:
+  codeql/cpp-all: 12.4.2

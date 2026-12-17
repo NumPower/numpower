@@ -20,7 +20,7 @@ SPDX-License-Identifier = "MIT"
 path = "CODE_OF_CONDUCT.md"
 precedence = "override"
 SPDX-FileCopyrightText = "Contributor Covenant authors (version 2.0, https://www.contributor-covenant.org)"
-SPDX-License-Identifier = "CC-BY-4.0"
+SPDX-License-Identifier = "CC-BY-4.0"  # provenance-allow: license of the code of conduct text, a community file (policy P1-32 rule 3)
 
 # Upstream license texts for the quarantined legacy code (legacy/NOTICE).
 [[annotations]]
@@ -52,3 +52,36 @@ path = "legacy/LICENSES/libgd-GD.txt"
 precedence = "override"
 SPDX-FileCopyrightText = "1994-2008 Cold Spring Harbor Laboratory, Boutell.Com, Inc., Pierre-Alain Joye and the other GD authors listed in the file"
 SPDX-License-Identifier = "GD"
+
+# Files that cannot carry a header: binary fuzz inputs and the arginfo header that
+# tools/stub/gen_arginfo.php generates (gen_stub writes no SPDX header).
+[[annotations]]
+path = ["tests/fuzz/corpus/**", "tests/fuzz/regressions/**", "src/php/numpower_arginfo.h"]
+SPDX-FileCopyrightText = "2026 The NumPower contributors"
+SPDX-License-Identifier = "MIT"
+
+# Vendored third-party files (third_party/MANIFEST.json). They stay byte-identical to
+# upstream, so they carry no header and need precedence = "override".
+[[annotations]]
+path = "tools/third_party/php-src/gen_stub.php"
+precedence = "override"
+SPDX-FileCopyrightText = ["Copyright © 1999–2026, The PHP Group and Contributors.", "Copyright © 1999–2026, Zend Technologies Ltd., a subsidiary company of Perforce Software, Inc."]
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "tools/third_party/php-src/LICENSE"
+precedence = "override"
+SPDX-FileCopyrightText = ["Copyright © 1999–2026, The PHP Group and Contributors.", "Copyright © 1999–2026, Zend Technologies Ltd., a subsidiary company of Perforce Software, Inc."]
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "tests/c/third_party/utest/utest.h"
+precedence = "override"
+SPDX-FileCopyrightText = "utest.h authors (Unlicense dedication, no upstream copyright notice)"
+SPDX-License-Identifier = "Unlicense"
+
+[[annotations]]
+path = "tests/c/third_party/utest/LICENSE"
+precedence = "override"
+SPDX-FileCopyrightText = "utest.h authors (Unlicense dedication, no upstream copyright notice)"
+SPDX-License-Identifier = "Unlicense"

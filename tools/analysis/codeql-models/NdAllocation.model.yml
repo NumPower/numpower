@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#static-analysis
+# References: CodeQL documentation "Customizing library models for C and C++" (data extensions);
+#             codeql/cpp-all 12.4.2: extensible predicates allocationFunctionModel (semmle/code/cpp/
+#             models/interfaces/Allocation.qll) and deallocationFunctionModel (Deallocation.qll)
+#
+# Data-extension model of NumPower's allocator pair. Rows added to these extensible predicates
+# reach every query of the C and C++ library, the stock use-after-free, double-free and
+# never-freed queries included. Columns:
+#   allocation:   namespace, type, subtypes, name, sizeArg, multArg, reallocPtrArg, requiresDealloc
+#   deallocation: namespace, type, subtypes, name, freedArg
+# Argument numbers count from 0. The qlpack.yml next to this file lists it under dataExtensions; keep it in step
+# with the QL classes of tools/analysis/codeql/NdAllocation.qll.
+extensions:
+  - addsTo:
+      pack: codeql/cpp-all
+      extensible: allocationFunctionModel
+    data:
+      # void *nd_platform_aligned_alloc(size_t size, size_t align): the size is parameter 0
+      - ["", "", False, "nd_platform_aligned_alloc", "0", "", "", True]
+  - addsTo:
+      pack: codeql/cpp-all
+      extensible: deallocationFunctionModel
+    data:
+      # void nd_platform_aligned_free(void *p): parameter 0 is released
+      - ["", "", False, "nd_platform_aligned_free", "0"]

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#static-analysis
+# References: CodeQL documentation (extension packs, data extensions, --model-packs; customizing
+#             library models for C and C++)
+#
+# Model pack: allocator models for the standard C and C++ queries. It is a library pack without
+# dependencies, as every extension pack must be. Use it by name:
+#   codeql database analyze <db> <queries> --additional-packs=tools/analysis/codeql-models \
+#       --model-packs=numpower/models
+name: numpower/models
+version: 0.1.0
+library: true
+extensionTargets:
+  codeql/cpp-all: '*'
+dataExtensions:
+  - '*.model.yml'

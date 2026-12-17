@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#ci-matrix
+# References: GitHub Actions workflow syntax; CMake presets manual
+#
+# The C core (no PHP involved) on every compiler and platform, through CMake presets
+# only: cmake --preset P, cmake --build --preset P, ctest --preset P -L <labels>.
+# Every row runs the labels unit, negative and fuzz-replay. The presets clangcl-ubsan
+# and msvc-debug-crt run in nightly.yml.
+#
+#   Linux x86_64   gcc-dev (GCC 14), gcc-dev in the gcc:15 container, clang-dev, gcc-asan-ubsan,
+#                  clang-asan-ubsan, clang-strict-sizes, clang-msan, valgrind, gcc-hardened,
+#                  clang-hardened
+#   Linux aarch64  gcc-dev, clang-asan-ubsan
+#   macOS (arm64)  appleclang-dev, macos-asan (Homebrew LLVM, see the preset)
+#   Windows        msvc-dev, msvc-asan, msvc-hardened, clangcl-dev
+#
+# clang presets use the pinned LLVM release installed by tools/ci/install-llvm.sh (or
+# install-llvm.ps1) and found through PATH. That release has no macOS archive, so the
+# macOS ASan row uses Homebrew LLVM instead.
+
+name: core
+
+on:
+  push:
+    branches: [core-refactor, 'ci/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLVM_VERSION: '23.1.7'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  core-presets:
+    name: core-presets (${{ matrix.os }}, ${{ matrix.preset }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    # Windows rows use PowerShell: Git Bash puts its own link.exe ahead of the MSVC
+    # linker. The preset commands below read the same in both shells.
+    defaults:
+      run:
+        shell: ${{ startsWith(matrix.os, 'windows') && 'pwsh' || 'bash' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, preset: gcc-dev, gcc: true }
+          - { os: ubuntu-24.04, preset: clang-dev, llvm: true }
+          - { os: ubuntu-24.04, preset: gcc-asan-ubsan, gcc: true }
+          - { os: ubuntu-24.04, preset: clang-asan-ubsan, llvm: true }
+          - { os: ubuntu-24.04, preset: clang-strict-sizes, llvm: true }
+          - { os: ubuntu-24.04, preset: clang-msan, llvm: true }
+          - { os: ubuntu-24.04, preset: valgrind, gcc: true, valgrind: true }
+          - { os: ubuntu-24.04, preset: gcc-hardened, gcc: true }
+          - { os: ubuntu-24.04, preset: clang-hardened, llvm: true }
+          - { os: ubuntu-24.04-arm, preset: gcc-dev, gcc: true }
+          - { os: ubuntu-24.04-arm, preset: clang-asan-ubsan, llvm: true }
+          - { os: macos-15, preset: appleclang-dev }
+          - { os: macos-15, preset: macos-asan, brew_llvm: true }
+          - { os: windows-2025, preset: msvc-dev, msvc: true }
+          - { os: windows-2025, preset: msvc-asan, msvc: true }
+          - { os: windows-2025, preset: msvc-hardened, msvc: true }
+          - { os: windows-2025, preset: clangcl-dev, msvc: true, llvm: true }
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use GCC 14
+        if: matrix.gcc
+        run: |
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
+
+      - name: Install Valgrind
+        if: matrix.valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        if: matrix.llvm
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VERSION }}-${{ hashFiles('tools/ci/install-llvm.sh', 'tools/ci/install-llvm.ps1') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (Linux)
+        if: matrix.llvm && runner.os == 'Linux'
+        run: |
+          bash tools/ci/install-llvm.sh "$LLVM_VERSION" "$RUNNER_TEMP/llvm"
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+          echo "CC=clang" >> "$GITHUB_ENV"
+          echo "CXX=clang++" >> "$GITHUB_ENV"
+
+      # ND_MACOS_LLVM is the variable the macos-asan preset reads: it puts that LLVM's bin
+      # directory in front of PATH, so the preset's clang is the Homebrew one.
+      - name: Install Homebrew LLVM
+        if: matrix.brew_llvm
+        run: |
+          brew install llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "ND_MACOS_LLVM=$(brew --prefix llvm)" >> "$GITHUB_ENV"
+
+      # The MSVC environment first, so that the LLVM directory added afterwards
+      # comes ahead of it on PATH (clang-cl) while cl.exe and link.exe stay reachable.
+      - name: Set up the MSVC environment
+        if: matrix.msvc
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      # ND_LLVM_BIN is the variable the clangcl presets read (the directory with clang-cl).
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (Windows)
+        if: matrix.llvm && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./tools/ci/install-llvm.ps1 $env:LLVM_VERSION (Join-Path $env:RUNNER_TEMP 'llvm')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = Join-Path $env:RUNNER_TEMP 'llvm\bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          Add-Content -Path $env:GITHUB_ENV -Value ('ND_LLVM_BIN=' + $bin)
+
+      - name: Configure (${{ matrix.preset }})
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build (${{ matrix.preset }})
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test (${{ matrix.preset }})
+        run: ctest --preset ${{ matrix.preset }} -L "unit|negative|fuzz-replay" --output-on-failure
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core-${{ matrix.os }}-${{ matrix.preset }}
+          path: |
+            out/${{ matrix.preset }}/Testing/Temporary
+            out/${{ matrix.preset }}/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # GCC 15 has no runner image yet: the same dev preset in the official gcc image
+  # (Debian; CMake and Ninja come from its package archive).
+  core-gcc15:
+    name: core-presets (ubuntu-24.04, gcc-dev, gcc:15 container)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: gcc:15@sha256:153dc8ba4da632a9f113a39462b37232aeae478ec5d47e0b6d909bece4a65511
+    env:
+      CC: gcc
+      CXX: g++
+    steps:
+      - name: Install CMake and Ninja
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build
+          gcc --version | head -n 1
+          cmake --version | head -n 1
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure (gcc-dev)
+        run: cmake --preset gcc-dev
+
+      - name: Build (gcc-dev)
+        run: cmake --build --preset gcc-dev
+
+      - name: Test (gcc-dev)
+        run: ctest --preset gcc-dev -L "unit|negative|fuzz-replay" --output-on-failure
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core-gcc15-gcc-dev
+          path: |
+            out/gcc-dev/Testing/Temporary
+            out/gcc-dev/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 7

@@ -4,3 +4,5 @@ which keep their own licenses (see third_party/MANIFEST.json and the LICENSE fil
 NumPower aims to be behaviour-compatible with NumPy's documented semantics. It is not affiliated with
 or endorsed by the NumPy project and contains no NumPy code outside legacy/.
 legacy/ (not built, excluded from release archives) contains third-party-derived code; see legacy/NOTICE.
+tools/third_party/php-src/gen_stub.php: BSD-3-Clause, Copyright (c) 1999-2026 The PHP Group and Contributors and Zend Technologies Ltd., vendored unmodified from php-src tag php-8.6.0; see tools/third_party/php-src/LICENSE.
+tests/c/third_party/utest/utest.h: Unlicense (public-domain dedication), vendored unmodified from https://github.com/sheredom/utest.h; see tests/c/third_party/utest/LICENSE.

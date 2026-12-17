@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#fuzzing
+# References: ClusterFuzzLite documentation, "Configuring ClusterFuzzLite" (project.yaml)
+#
+# ClusterFuzzLite project configuration. The core is C11 and has no C++ code, so the language is c.
+language: c

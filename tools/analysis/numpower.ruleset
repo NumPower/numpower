@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-License-Identifier: MIT
+SPDX-FileCopyrightText: 2026 The NumPower contributors
+Provenance: original        Spec: docs/spec/build.md#static-analysis
+References: Microsoft documentation of C/C++ code analysis rule sets (/analyze:ruleset) and of the
+warnings C6001, C6011, C6014, C6031, C6262, C6385, C6386, C6387, C6388 and C28182
+-->
+<!--
+  MSVC code analysis rule set for NumPower (cl /analyze:ruleset). Exactly the rules below are
+  enabled, and each is an error, so a result is a failed run: the gate is zero results.
+
+    C6001   use of an uninitialised value or memory
+    C6011   dereference of a possibly null pointer
+    C6014   leak of memory that was allocated and not released
+    C6031   return value ignored
+    C6262   excessive stack use by locals
+    C6385   read outside the bounds of a buffer
+    C6386   write outside the bounds of a buffer
+    C6387   a parameter or return value may be null where a non-null value is needed
+    C6388   a value may not satisfy a precondition of the function it is passed to
+    C28182  dereference of a pointer that may be null (SAL annotated)
+
+  Used by the msvc-analyze CMake preset (core) and by tools/analysis/msvc-analyze.ps1 (binding).
+-->
+<RuleSet Name="NumPower native analysis rules" Description="Memory safety rules of /analyze, all errors" ToolsVersion="17.0">
+  <Rules AnalyzerId="Microsoft.Analyzers.NativeCodeAnalysis" RuleNamespace="Microsoft.Rules.Native">
+    <Rule Id="C6001" Action="Error" />
+    <Rule Id="C6011" Action="Error" />
+    <Rule Id="C6014" Action="Error" />
+    <Rule Id="C6031" Action="Error" />
+    <Rule Id="C6262" Action="Error" />
+    <Rule Id="C6385" Action="Error" />
+    <Rule Id="C6386" Action="Error" />
+    <Rule Id="C6387" Action="Error" />
+    <Rule Id="C6388" Action="Error" />
+    <Rule Id="C28182" Action="Error" />
+  </Rules>
+</RuleSet>

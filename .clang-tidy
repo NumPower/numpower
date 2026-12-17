@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#static-analysis
+# References: LLVM clang-tidy documentation (checks, configuration file, HeaderFilterRegex,
+#             check options, clang-analyzer options); Clang Static Analyzer documentation
+#             (unix.DynamicMemoryModeling)
+#
+# clang-tidy profile of the C core (src/core, src/kernels, later src/generated). The binding has
+# its own profile in src/php/.clang-tidy, which inherits this one. Every diagnostic is an error
+# and the gate is zero diagnostics, so a suppression needs a NOLINT comment with a reason.
+#
+#   run-clang-tidy -p out/<preset> -quiet -warnings-as-errors='*' src/core src/kernels
+#
+# Groups:
+#   bugprone-*, cert-*                 bug patterns and the CERT C rules
+#   clang-analyzer-*                   the Clang Static Analyzer, run by clang-tidy
+#   cppcoreguidelines-init-variables   every local is initialised where it is declared
+#   cppcoreguidelines-avoid-non-const-global-variables
+#                                      the core defines no writable global (the hygiene job checks
+#                                      the object files as well)
+#   misc-no-recursion                  no recursion in the core
+#   readability-non-const-parameter    a pointer parameter that is only read is const
+#
+# Dropped from bugprone-*: bugprone-easily-swappable-parameters. It fires on the API as it is
+# (nd_cpuid takes the leaf and the subleaf, both uint32_t) and would fire on almost every
+# signature the array code adds (rows and columns, offset and stride, input and output length).
+# The parameters of the core are told apart by their names and by tests, not by type.
+#
+# Dropped from clang-analyzer-*: clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling.
+# In C11 mode it reports every memcpy, memmove, memset and strcpy and asks for the bounds-checked
+# Annex K functions (memcpy_s, memset_s). Annex K is optional in C11 and absent from glibc and
+# from Apple's C library, so the core cannot follow the advice; bounds are the business of the
+# code and of the sanitizer presets. The other insecureAPI checkers stay on.
+Checks: '-*,bugprone-*,cert-*,clang-analyzer-*,cppcoreguidelines-init-variables,cppcoreguidelines-avoid-non-const-global-variables,misc-no-recursion,readability-non-const-parameter,-bugprone-easily-swappable-parameters,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling'
+WarningsAsErrors: '*'
+# Only diagnostics located in headers under src/ are reported; system and PHP headers never are.
+# The class accepts both path separators, because clang-tidy matches the path as the compiler
+# database spells it (backslashes on Windows).
+HeaderFilterRegex: 'src[/\\]'
+FormatStyle: none
+CheckOptions:
+  # Feature-test macros are reserved names by definition (the C library documents them) and a
+  # translation unit has to define them before its first system header: _POSIX_C_SOURCE for
+  # posix_memalign and the pthread names, _NO_CRT_STDIO_INLINE for the UCRT. The alias checks
+  # keep their own copy of the option.
+  - key: bugprone-reserved-identifier.AllowedIdentifiers
+    value: '_POSIX_C_SOURCE;_GNU_SOURCE;_DEFAULT_SOURCE;_XOPEN_SOURCE;_DARWIN_C_SOURCE;_NO_CRT_STDIO_INLINE'
+  - key: cert-dcl37-c.AllowedIdentifiers
+    value: '_POSIX_C_SOURCE;_GNU_SOURCE;_DEFAULT_SOURCE;_XOPEN_SOURCE;_DARWIN_C_SOURCE;_NO_CRT_STDIO_INLINE'
+  - key: cert-dcl51-cpp.AllowedIdentifiers
+    value: '_POSIX_C_SOURCE;_GNU_SOURCE;_DEFAULT_SOURCE;_XOPEN_SOURCE;_DARWIN_C_SOURCE;_NO_CRT_STDIO_INLINE'
+  # The shift counts and masks of the core are positive integer literals (UINT64_C(1) << 20,
+  # bits & 0x06). Only a signed variable or a negative constant is a sign hazard.
+  - key: bugprone-signed-bitwise.IgnorePositiveIntegerLiterals
+    value: 'true'
+  # Clang Static Analyzer option required by docs/spec/build.md#static-analysis: the analyzer
+  # assumes that every allocating and deallocating function carries ownership_returns,
+  # ownership_takes or ownership_holds, which is the NumPower convention (src/core/nd_annot.h).
+  # clang-tidy forwards analyzer options that carry the "clang-analyzer-" prefix. "clang --analyze"
+  # takes the same setting as "-Xclang -analyzer-config -Xclang
+  # unix.DynamicMemoryModeling:Optimistic=true", and CodeChecker takes those arguments from a file
+  # given with --saargs. (The analyzer documents this option as meant for development.)
+  - key: clang-analyzer-unix.DynamicMemoryModeling:Optimistic
+    value: 'true'

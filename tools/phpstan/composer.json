@@ -1,0 +1,26 @@
+{
+    "name": "numpower/phpstan-extension",
+    "description": "PHPStan extension for NumPower: operator types for NDArray and the NumPower stub",
+    "type": "phpstan-extension",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.4 <8.7",
+        "phpstan/phpstan": "2.4.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "NumPower\\PhpStan\\": "src/"
+        }
+    },
+    "extra": {
+        "phpstan": {
+            "includes": [
+                "extension.neon"
+            ]
+        }
+    },
+    "minimum-stability": "stable",
+    "config": {
+        "sort-packages": true
+    }
+}

@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/binding.md#analyser-extensions
+# References: PHPStan configuration reference (public)
+#
+# Gate for the PHPStan extension: sample.php must analyse with zero errors at level max.
+# Run from the repository root:
+#   php tools/phpstan/vendor/bin/phpstan analyse -c tests/tools/phpstan.neon
+
+includes:
+    - ../../tools/phpstan/extension.neon
+
+parameters:
+    level: max
+    paths:
+        - sample.php
+    # Relative to this file; the directory name is ignored by .gitignore.
+    tmpDir: .phpstan-cache

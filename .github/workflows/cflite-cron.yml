@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#ci-matrix
+# References: ClusterFuzzLite documentation, "Running ClusterFuzzLite" > GitHub Actions (corpus pruning, coverage reports)
+#
+# Weekly housekeeping for the fuzzing corpus: prune the corpus that cflite-batch.yml
+# builds up, and produce a coverage report. Batch fuzzing requires pruning, so this
+# file must stay enabled while cflite-batch.yml is. No storage repository is
+# configured; corpus and coverage reports are kept as GitHub Actions artifacts.
+#
+# GitHub runs `schedule` triggers only for the workflow file on the default branch,
+# so the schedule below takes effect once this file is on that branch; until then, and at
+# any time, it can be started by hand with workflow_dispatch (nightly.yml is dispatch-only,
+# see the top of that file).
+#
+# Known gap: the ClusterFuzzLite actions are Docker actions that use gcr.io/oss-fuzz-base
+# images by the mutable tag v1 inside their own action.yml; that cannot be pinned here.
+name: cflite-cron
+
+on:
+  schedule:
+    - cron: '31 5 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prune:
+    name: cflite-prune
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Build fuzzers (address)
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c
+          sanitizer: address
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prune the corpus
+        id: run
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c
+          sanitizer: address
+          mode: prune
+          fuzz-seconds: 600
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  coverage:
+    name: cflite-coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Build fuzzers (coverage)
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c
+          sanitizer: coverage
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate the coverage report
+        id: run
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c
+          sanitizer: coverage
+          mode: coverage
+          fuzz-seconds: 600
+          github-token: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#provenance-checks
+# References: GitHub Actions workflow syntax; ScanCode toolkit and jscpd command-line documentation
+#
+# The provenance gate: every subcommand of tools/ci/provenance.php, including the ones
+# that need a reference checkout (clone detection and text similarity against NumPy)
+# and a license scan (ScanCode). The NumPy checkout lives in the runner temp directory
+# only and is never part of the workspace, the scan or the uploaded reports. The raw
+# jscpd JSON report quotes code fragments, so it is deleted before the upload; the
+# artifact holds the gate's per-check reports and log and the ScanCode JSON of this
+# repository.
+
+name: provenance
+
+on:
+  push:
+    branches: [core-refactor, 'ci/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  provenance:
+    name: provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # NumPy release tag and the commit it points to (checked after the clone).
+      NUMPY_TAG: v2.5.5
+      NUMPY_COMMIT: afcbc6d21a88a7b59c5bfe115198e24ed51b3dae
+      JSCPD_VERSION: 5.4.3
+      SCANCODE_VERSION: 33.0.0
+    steps:
+      # Full history: the archive check inspects what git archive would ship for HEAD.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up PHP 8.6
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: '8.6'
+          tools: composer:v2
+          coverage: none
+
+      - name: Install the PHP dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Install jscpd ${{ env.JSCPD_VERSION }}
+        run: |
+          npm install --prefix "$RUNNER_TEMP/jscpd" --no-audit --no-fund "jscpd@$JSCPD_VERSION"
+          "$RUNNER_TEMP/jscpd/node_modules/.bin/jscpd" --version
+
+      - name: Fetch the NumPy reference checkout (${{ env.NUMPY_TAG }}) outside the workspace
+        run: |
+          git clone --quiet --depth 1 --branch "$NUMPY_TAG" https://github.com/numpy/numpy.git "$RUNNER_TEMP/numpy"
+          test "$(git -C "$RUNNER_TEMP/numpy" rev-parse HEAD)" = "$NUMPY_COMMIT"
+
+      - name: Install ScanCode ${{ env.SCANCODE_VERSION }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/scancode-venv"
+          "$RUNNER_TEMP/scancode-venv/bin/python" -m pip install --disable-pip-version-check --quiet "scancode-toolkit==$SCANCODE_VERSION"
+          "$RUNNER_TEMP/scancode-venv/bin/scancode" --version
+
+      - name: Scan licenses and copyrights (legacy, vendor and third_party excluded)
+        run: |
+          "$RUNNER_TEMP/scancode-venv/bin/scancode" \
+            --license --copyright --license-references \
+            --ignore 'legacy/*' --ignore '*/legacy/*' \
+            --ignore 'vendor/*' --ignore '*/vendor/*' \
+            --ignore 'third_party/*' --ignore '*/third_party/*' \
+            --ignore '.git/*' \
+            --json-pp "$RUNNER_TEMP/scancode.json" \
+            "$GITHUB_WORKSPACE"
+
+      - name: Run the provenance checks
+        run: |
+          mkdir -p "$RUNNER_TEMP/provenance-reports"
+          php tools/ci/provenance.php all \
+            --numpy-src "$RUNNER_TEMP/numpy" \
+            --scancode-json "$RUNNER_TEMP/scancode.json" \
+            --jscpd "$RUNNER_TEMP/jscpd/node_modules/.bin/jscpd" \
+            --report-dir "$RUNNER_TEMP/provenance-reports" \
+            2>&1 | tee "$RUNNER_TEMP/provenance-reports/provenance.log"
+
+      # provenance.php keeps jscpd's raw JSON under <report-dir>/jscpd; that file quotes
+      # code fragments of both trees and must not be published.
+      - name: Drop the raw jscpd report
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/provenance-reports/jscpd"
+
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provenance-reports
+          path: |
+            ${{ runner.temp }}/provenance-reports
+            ${{ runner.temp }}/scancode.json
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,982 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/${presetName}"
+    },
+    {
+      "name": "windows",
+      "hidden": true,
+      "inherits": [
+        "base"
+      ],
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "linux",
+      "hidden": true,
+      "inherits": [
+        "base"
+      ],
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "macos",
+      "hidden": true,
+      "inherits": [
+        "base"
+      ],
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "cl",
+      "hidden": true,
+      "inherits": [
+        "windows"
+      ],
+      "description": "cl from the Visual Studio environment of the shell (run vcvars64.bat first)",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "toolset": {
+        "value": "host=x64",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "cl",
+        "ND_EXPECT_COMPILER": "msvc"
+      }
+    },
+    {
+      "name": "clangcl",
+      "hidden": true,
+      "inherits": [
+        "windows"
+      ],
+      "description": "clang-cl of the LLVM whose bin directory is in the environment variable ND_LLVM_BIN (or already on PATH); run vcvars64.bat first",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "toolset": {
+        "value": "host=x64",
+        "strategy": "external"
+      },
+      "environment": {
+        "PATH": "$env{ND_LLVM_BIN};$penv{PATH}"
+      },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-cl",
+        "ND_EXPECT_COMPILER": "clangcl"
+      }
+    },
+    {
+      "name": "gcc",
+      "hidden": true,
+      "inherits": [
+        "linux"
+      ],
+      "description": "GCC chosen by the CC environment variable",
+      "cacheVariables": {
+        "ND_EXPECT_COMPILER": "gcc"
+      }
+    },
+    {
+      "name": "clang",
+      "hidden": true,
+      "inherits": [
+        "linux"
+      ],
+      "description": "Clang chosen by the CC environment variable",
+      "cacheVariables": {
+        "ND_EXPECT_COMPILER": "clang"
+      }
+    },
+    {
+      "name": "appleclang",
+      "hidden": true,
+      "inherits": [
+        "macos"
+      ],
+      "description": "Apple clang (the default cc)",
+      "cacheVariables": {
+        "ND_EXPECT_COMPILER": "appleclang"
+      }
+    },
+    {
+      "name": "dev",
+      "hidden": true,
+      "description": "Warnings are errors, debug assertions, Debug build",
+      "cacheVariables": {
+        "ND_DEV": "ON",
+        "ND_DEBUG": "ON",
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "release",
+      "hidden": true,
+      "description": "Shipped configuration: no debug assertions, Release build",
+      "cacheVariables": {
+        "ND_DEBUG": "OFF",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "hardened",
+      "hidden": true,
+      "description": "Release build with the hardening flags",
+      "cacheVariables": {
+        "ND_DEBUG": "OFF",
+        "ND_HARDENING": "ON",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "msvc-dev",
+      "inherits": [
+        "cl",
+        "dev"
+      ],
+      "description": "cl, dev configuration"
+    },
+    {
+      "name": "msvc-release",
+      "inherits": [
+        "cl",
+        "release"
+      ],
+      "description": "cl, shipped configuration"
+    },
+    {
+      "name": "msvc-hardened",
+      "inherits": [
+        "cl",
+        "hardened"
+      ],
+      "description": "cl, hardened configuration (the hardening on Windows is /sdl, which every build has)"
+    },
+    {
+      "name": "msvc-asan",
+      "inherits": [
+        "cl",
+        "dev"
+      ],
+      "description": "cl with AddressSanitizer; /RTC1 cannot be combined with it, so the build type is RelWithDebInfo",
+      "cacheVariables": {
+        "ND_SANITIZER": "msvc-asan",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "msvc-debug-crt",
+      "inherits": [
+        "cl",
+        "dev"
+      ],
+      "description": "cl with /RTC1 /MDd and the C runtime debug heap leak check",
+      "cacheVariables": {
+        "ND_SANITIZER": "msvc-debug-crt"
+      }
+    },
+    {
+      "name": "msvc-analyze",
+      "inherits": [
+        "cl",
+        "dev"
+      ],
+      "description": "cl /analyze with SARIF output; the rule set arrives with the analysis tools",
+      "cacheVariables": {
+        "ND_ANALYSIS": "ON",
+        "ND_EXTRA_C_FLAGS": "/analyze:external-;/analyze:log:format:sarif;/analyze:ruleset;${sourceDir}/tools/analysis/numpower.ruleset"
+      }
+    },
+    {
+      "name": "clangcl-dev",
+      "inherits": [
+        "clangcl",
+        "dev"
+      ],
+      "description": "clang-cl, dev configuration"
+    },
+    {
+      "name": "clangcl-ubsan",
+      "inherits": [
+        "clangcl",
+        "dev"
+      ],
+      "description": "clang-cl with UndefinedBehaviorSanitizer and the implicit-conversion checks",
+      "cacheVariables": {
+        "ND_SANITIZER": "clangcl-ubsan"
+      }
+    },
+    {
+      "name": "clangcl-fuzz",
+      "inherits": [
+        "clangcl",
+        "dev"
+      ],
+      "description": "clang-cl fuzz build: libFuzzer engine with AddressSanitizer and UndefinedBehaviorSanitizer; the debug C runtime cannot be combined with AddressSanitizer, so the build type is RelWithDebInfo",
+      "cacheVariables": {
+        "ND_FUZZ_ENGINE": "libfuzzer",
+        "ND_SANITIZER": "asan-ubsan",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "gcc-dev",
+      "inherits": [
+        "gcc",
+        "dev"
+      ],
+      "description": "GCC, dev configuration"
+    },
+    {
+      "name": "gcc-release",
+      "inherits": [
+        "gcc",
+        "release"
+      ],
+      "description": "GCC, shipped configuration"
+    },
+    {
+      "name": "gcc-hardened",
+      "inherits": [
+        "gcc",
+        "hardened"
+      ],
+      "description": "GCC, hardened configuration"
+    },
+    {
+      "name": "gcc-asan-ubsan",
+      "inherits": [
+        "gcc",
+        "dev"
+      ],
+      "description": "GCC with AddressSanitizer and UndefinedBehaviorSanitizer",
+      "cacheVariables": {
+        "ND_SANITIZER": "asan-ubsan"
+      }
+    },
+    {
+      "name": "gcc-analyzer",
+      "inherits": [
+        "gcc",
+        "dev"
+      ],
+      "description": "GCC -fanalyzer; the malloc-family diagnostics are errors",
+      "cacheVariables": {
+        "ND_ANALYSIS": "ON",
+        "ND_EXTRA_C_FLAGS": "-fanalyzer;-Werror=analyzer-malloc-leak;-Werror=analyzer-double-free;-Werror=analyzer-use-after-free;-Werror=analyzer-mismatching-deallocation;-Werror=analyzer-free-of-non-heap"
+      }
+    },
+    {
+      "name": "clang-dev",
+      "inherits": [
+        "clang",
+        "dev"
+      ],
+      "description": "Clang, dev configuration"
+    },
+    {
+      "name": "clang-hardened",
+      "inherits": [
+        "clang",
+        "hardened"
+      ],
+      "description": "Clang, hardened configuration"
+    },
+    {
+      "name": "clang-asan-ubsan",
+      "inherits": [
+        "clang",
+        "dev"
+      ],
+      "description": "Clang with AddressSanitizer and UndefinedBehaviorSanitizer",
+      "cacheVariables": {
+        "ND_SANITIZER": "asan-ubsan"
+      }
+    },
+    {
+      "name": "clang-strict-sizes",
+      "inherits": [
+        "clang",
+        "dev"
+      ],
+      "description": "Clang with the sanitizers plus the integer-size checks on ndcore",
+      "cacheVariables": {
+        "ND_SANITIZER": "strict-sizes"
+      }
+    },
+    {
+      "name": "clang-msan",
+      "inherits": [
+        "clang",
+        "dev"
+      ],
+      "description": "Clang with MemorySanitizer",
+      "cacheVariables": {
+        "ND_SANITIZER": "msan"
+      }
+    },
+    {
+      "name": "valgrind",
+      "inherits": [
+        "linux",
+        "dev"
+      ],
+      "description": "GCC or Clang (CC), every test under Valgrind memcheck",
+      "cacheVariables": {
+        "ND_SANITIZER": "valgrind"
+      }
+    },
+    {
+      "name": "analysis",
+      "inherits": [
+        "clang",
+        "dev"
+      ],
+      "description": "Clang, analysis build (ND_ANALYSIS=1) for clang-tidy and the Clang Static Analyzer",
+      "cacheVariables": {
+        "ND_ANALYSIS": "ON"
+      }
+    },
+    {
+      "name": "clang-fuzz",
+      "inherits": [
+        "clang",
+        "dev"
+      ],
+      "description": "Clang fuzz build: libFuzzer engine with AddressSanitizer and UndefinedBehaviorSanitizer",
+      "cacheVariables": {
+        "ND_FUZZ_ENGINE": "libfuzzer",
+        "ND_SANITIZER": "asan-ubsan"
+      }
+    },
+    {
+      "name": "appleclang-dev",
+      "inherits": [
+        "appleclang",
+        "dev"
+      ],
+      "description": "Apple clang, dev configuration"
+    },
+    {
+      "name": "macos-asan",
+      "inherits": [
+        "macos",
+        "dev"
+      ],
+      "description": "AddressSanitizer and UndefinedBehaviorSanitizer; clang from PATH, with the bin directory of ND_MACOS_LLVM (a Homebrew LLVM) in front when that variable is set",
+      "environment": {
+        "PATH": "$env{ND_MACOS_LLVM}/bin:$penv{PATH}"
+      },
+      "cacheVariables": {
+        "ND_SANITIZER": "macos-asan",
+        "CMAKE_C_COMPILER": "clang",
+        "ND_EXPECT_COMPILER": "clang"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "msvc-dev",
+      "configurePreset": "msvc-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "msvc-hardened",
+      "configurePreset": "msvc-hardened",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "msvc-asan",
+      "configurePreset": "msvc-asan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "msvc-debug-crt",
+      "configurePreset": "msvc-debug-crt",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "msvc-analyze",
+      "configurePreset": "msvc-analyze",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "clangcl-dev",
+      "configurePreset": "clangcl-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "clangcl-ubsan",
+      "configurePreset": "clangcl-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "clangcl-fuzz",
+      "configurePreset": "clangcl-fuzz",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "gcc-dev",
+      "configurePreset": "gcc-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "gcc-release",
+      "configurePreset": "gcc-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "gcc-hardened",
+      "configurePreset": "gcc-hardened",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "gcc-asan-ubsan",
+      "configurePreset": "gcc-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "gcc-analyzer",
+      "configurePreset": "gcc-analyzer",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "clang-dev",
+      "configurePreset": "clang-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "clang-hardened",
+      "configurePreset": "clang-hardened",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "clang-asan-ubsan",
+      "configurePreset": "clang-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "clang-strict-sizes",
+      "configurePreset": "clang-strict-sizes",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "clang-msan",
+      "configurePreset": "clang-msan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "valgrind",
+      "configurePreset": "valgrind",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "analysis",
+      "configurePreset": "analysis",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "clang-fuzz",
+      "configurePreset": "clang-fuzz",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "appleclang-dev",
+      "configurePreset": "appleclang-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "macos-asan",
+      "configurePreset": "macos-asan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "msvc-dev",
+      "configurePreset": "msvc-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "msvc-hardened",
+      "configurePreset": "msvc-hardened",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "msvc-asan",
+      "configurePreset": "msvc-asan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "msvc-debug-crt",
+      "configurePreset": "msvc-debug-crt",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "msvc-analyze",
+      "configurePreset": "msvc-analyze",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "clangcl-dev",
+      "configurePreset": "clangcl-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "clangcl-ubsan",
+      "configurePreset": "clangcl-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "clangcl-fuzz",
+      "configurePreset": "clangcl-fuzz",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "gcc-dev",
+      "configurePreset": "gcc-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "gcc-release",
+      "configurePreset": "gcc-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "gcc-hardened",
+      "configurePreset": "gcc-hardened",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "gcc-asan-ubsan",
+      "configurePreset": "gcc-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "gcc-analyzer",
+      "configurePreset": "gcc-analyzer",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "clang-dev",
+      "configurePreset": "clang-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "clang-hardened",
+      "configurePreset": "clang-hardened",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "clang-asan-ubsan",
+      "configurePreset": "clang-asan-ubsan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "clang-strict-sizes",
+      "configurePreset": "clang-strict-sizes",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "clang-msan",
+      "configurePreset": "clang-msan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "valgrind",
+      "configurePreset": "valgrind",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "analysis",
+      "configurePreset": "analysis",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "clang-fuzz",
+      "configurePreset": "clang-fuzz",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "appleclang-dev",
+      "configurePreset": "appleclang-dev",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "macos-asan",
+      "configurePreset": "macos-asan",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    }
+  ]
+}

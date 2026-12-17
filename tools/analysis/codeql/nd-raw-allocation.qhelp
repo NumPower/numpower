@@ -1,0 +1,63 @@
+<!--
+SPDX-License-Identifier: MIT
+SPDX-FileCopyrightText: 2026 The NumPower contributors
+Provenance: original        Spec: docs/spec/build.md#static-analysis
+References: CodeQL query help (qhelp) format
+-->
+<!DOCTYPE qhelp PUBLIC "-//Semmle//qhelp//EN" "qhelp.dtd">
+<qhelp>
+
+<overview>
+<p>
+All memory of the NumPower core comes from one allocator pair, <code>nd_platform_aligned_alloc</code>
+and <code>nd_platform_aligned_free</code>, which live in the platform layer
+(<code>src/core/nd_platform.c</code>). From the storage phase the allocator file
+(<code>src/core/nd_mem.c</code>) is the only other place that may call the C library allocator.
+</p>
+<p>
+This query reports a call to <code>malloc</code>, <code>calloc</code>, <code>realloc</code>,
+<code>free</code>, <code>aligned_alloc</code>, <code>posix_memalign</code>, <code>_aligned_malloc</code>,
+<code>alloca</code>, <code>emalloc</code> or <code>efree</code> in a file under <code>src/core</code>,
+<code>src/kernels</code> or <code>src/generated</code> that is not one of those two files. Memory
+obtained that way is invisible to the allocator counters, to the debug canaries and to the
+ownership annotations that the static analysers rely on, so leaks and double frees in it go
+unnoticed.
+</p>
+</overview>
+
+<recommendation>
+<p>
+Allocate through the allocator functions of the core and release the block with the matching
+release function. Kernels do not allocate at all: they receive their buffers from the caller.
+</p>
+</recommendation>
+
+<example>
+<p>
+The first function calls the C library directly. The second uses the platform allocator and
+releases the block on every path.
+</p>
+<sample language="c">
+#include "nd_platform.h"
+
+/* Reported: raw allocation outside the platform layer. */
+double *scratch_bad(size_t n) {
+    return (double *)malloc(n * sizeof(double));
+}
+
+/* Correct. */
+int scratch_good(size_t n) {
+    double *p = (double *)nd_platform_aligned_alloc(n * sizeof(double), 64);
+    int ok = (p != NULL);
+
+    nd_platform_aligned_free(p);
+    return ok;
+}
+</sample>
+</example>
+
+<references>
+<li>NumPower build specification: static analysis, raw-allocation ban.</li>
+</references>
+
+</qhelp>

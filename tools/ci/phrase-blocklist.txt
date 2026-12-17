@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#provenance-checks
+# References: none
+#
+# Phrases that must not appear in committed files outside legacy/ and the third-party
+# directories. provenance.php bans reads this file: one entry per line, matched as a
+# case-insensitive substring; lines starting with # and blank lines are ignored.
+0x5f3759df
+Mystery kernel

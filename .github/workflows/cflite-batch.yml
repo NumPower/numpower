@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#ci-matrix
+# References: ClusterFuzzLite documentation, "Running ClusterFuzzLite" > GitHub Actions (batch fuzzing)
+#
+# Nightly batch fuzzing of the C core with AddressSanitizer, UndefinedBehaviorSanitizer
+# and MemorySanitizer (MemorySanitizer is usable because the core depends only on libc).
+# The corpus grows from run to run and is pruned by cflite-cron.yml; it is kept as
+# GitHub Actions artifacts because no storage repository is configured (the
+# documentation makes the storage repository optional).
+#
+# GitHub runs `schedule` triggers only for the workflow file on the default branch,
+# so the schedule below takes effect once this file is on that branch; until then, and at
+# any time, it can be started by hand with workflow_dispatch (nightly.yml is dispatch-only,
+# see the top of that file).
+#
+# Known gap: the ClusterFuzzLite actions are Docker actions that use gcr.io/oss-fuzz-base
+# images by the mutable tag v1 inside their own action.yml; that cannot be pinned here.
+name: cflite-batch
+
+on:
+  schedule:
+    - cron: '43 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  batch:
+    name: cflite-batch (${{ matrix.sanitizer }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, undefined, memory]
+    steps:
+      - name: Build fuzzers (${{ matrix.sanitizer }})
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c
+          sanitizer: ${{ matrix.sanitizer }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run fuzzers (batch, one hour)
+        id: run
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c
+          sanitizer: ${{ matrix.sanitizer }}
+          mode: batch
+          fuzz-seconds: 3600
+          github-token: ${{ secrets.GITHUB_TOKEN }}

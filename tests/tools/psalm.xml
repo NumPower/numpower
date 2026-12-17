@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<!--
+SPDX-License-Identifier: MIT
+SPDX-FileCopyrightText: 2026 The NumPower contributors
+Provenance: original        Spec: docs/spec/binding.md#analyser-extensions
+References: Psalm configuration documentation (public)
+
+Gate for the Psalm plugin: sample.php must analyse with zero errors at error level 1.
+Run from the repository root with the psalm binary of tools/psalm, the configuration
+tests/tools/psalm.xml and the no-cache option (see docs/spec/binding.md#analyser-extensions).
+-->
+<psalm
+    errorLevel="1"
+    resolveFromConfigFile="true"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xmlns="https://getpsalm.org/schema/config"
+    xsi:schemaLocation="https://getpsalm.org/schema/config ../../tools/psalm/vendor/vimeo/psalm/config.xsd"
+>
+    <projectFiles>
+        <file name="sample.php"/>
+    </projectFiles>
+
+    <plugins>
+        <pluginClass class="NumPower\PsalmPlugin\Plugin"/>
+    </plugins>
+
+    <stubs>
+        <file name="../../stubs/numpower.stub.php"/>
+    </stubs>
+</psalm>

@@ -1,0 +1,690 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#static-analysis
+# References: GitHub Actions workflow syntax; LLVM clang-tidy, Clang Static Analyzer; CodeChecker, cppcheck, CodeQL and MSVC /analyze documentation
+#
+# Static analysis gates for the C core and the PHP binding. Every job here is
+# blocking on pull requests. The jobs call only the command contract: CMake
+# presets, tools/ci/*.sh|ps1|php, tools/dev/*.ps1 and tools/analysis/*.
+#
+# The clang and gcc presets take their compiler from the CC environment variable (a preset
+# configure stops when the compiler found is another family), so every job that configures
+# one of them sets CC. Windows jobs run cmake from PowerShell: under Git Bash the link.exe
+# of Git for Windows comes ahead of the MSVC linker.
+#
+# tools/analysis/selftest.php runs in every analyser job for the analyser that job gates
+# (--analyzers, with --require so that a missing tool fails instead of being skipped): the
+# three buggy fixtures must be reported and the out-parameter fixture must stay silent.
+#
+# Actions are pinned to full commit SHAs with the release tag in a comment.
+# Known gap, recorded here on purpose: php/php-windows-builder runs an unpinned
+# actions/checkout internally. This file does not use it; the Windows jobs use the
+# repository scripts and a commit-pinned php-sdk-binary-tools checkout.
+name: static
+
+on:
+  push:
+    branches: [core-refactor, 'ci/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLVM_VERSION: '23.1.7'
+  CODECHECKER_VERSION: '6.29.3'
+  CPPCHECK_VERSION: '2.13.0'
+  PHP_BRANCH: '8.6'
+  # php/php-sdk-binary-tools, tag php-sdk-2.9.0 (commit checked after the clone).
+  PHP_SDK_TAG: php-sdk-2.9.0
+  PHP_SDK_COMMIT: 81b356186db123ce9cd65149cee4683211a59ebd
+
+jobs:
+  clang-tidy:
+    name: clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC: clang
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (no-op when restored from the cache)
+        run: bash tools/ci/install-llvm.sh "$LLVM_VERSION" "$HOME/llvm"
+
+      - name: Save the LLVM cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Put LLVM on PATH
+        run: echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: Set up PHP (headers for the binding)
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ env.PHP_BRANCH }}
+          tools: none
+          coverage: none
+
+      - name: Configure clang-dev with the PHP include directories
+        run: |
+          set -euo pipefail
+          clang --version
+          # php-config prints "-I<dir> -I<dir> ..."; CMake wants a semicolon list.
+          inc="$(php-config --includes | sed -e 's/-I//g' -e 's/^ *//' -e 's/ *$//' -e 's/  */;/g')"
+          echo "PHP include directories: $inc"
+          cmake --preset clang-dev "-DND_PHP_INCLUDE_DIRS=${inc}"
+          # run-clang-tidy exits 0 when its file patterns match nothing, so make sure that the core and
+          # the binding (nd_php_check) are really in the compilation database.
+          for dir in src/core src/php; do
+            n="$(jq --arg d "/${dir}/" '[.[] | select(.file | contains($d))] | length' out/clang-dev/compile_commands.json)"
+            echo "translation units under ${dir}: ${n}"
+            test "${n}" -gt 0 || { echo "no translation unit under ${dir} in the compilation database" >&2; exit 1; }
+          done
+          grep -q 'nd_php_check' out/clang-dev/compile_commands.json
+
+      - name: clang-tidy core (src/core, src/kernels)
+        run: run-clang-tidy -p out/clang-dev -quiet -warnings-as-errors='*' -j "$(nproc)" src/core src/kernels
+
+      - name: clang-tidy binding (src/php, profile src/php/.clang-tidy)
+        run: run-clang-tidy -p out/clang-dev -quiet -warnings-as-errors='*' -j "$(nproc)" src/php
+
+      - name: Analyser fixtures (tools/analysis/selftest.php, clang-tidy)
+        run: php tools/analysis/selftest.php --analyzers=tidy --require=tidy
+
+  csa:
+    name: csa (Clang Static Analyzer)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC: clang
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (no-op when restored from the cache)
+        run: bash tools/ci/install-llvm.sh "$LLVM_VERSION" "$HOME/llvm"
+
+      - name: Save the LLVM cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Put LLVM on PATH
+        run: echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: Set up PHP (selftest runner)
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ env.PHP_BRANCH }}
+          tools: none
+          coverage: none
+
+      - name: Configure and build the analysis amalgamation
+        run: |
+          set -euo pipefail
+          cmake --preset analysis
+          cmake --build --preset analysis
+
+      - name: Analyze the amalgamation (any finding fails)
+        run: |
+          set -euo pipefail
+          src=tools/analysis/nd_core_all.c
+          if [ ! -f "$src" ]; then
+            src="$(find out/analysis -name nd_core_all.c | sed -n '1p')"
+          fi
+          test -n "$src" || { echo "nd_core_all.c not found" >&2; exit 1; }
+          # -analyzer-werror turns analyzer warnings into errors so that the exit code is the gate.
+          clang --analyze -std=c11 \
+            -Xclang -analyzer-werror \
+            -Xclang -analyzer-config -Xclang unix.DynamicMemoryModeling:Optimistic=true \
+            -I src/core -I src/kernels -I src/generated -I tools/analysis \
+            "$src"
+
+      - name: Analyser fixtures (tools/analysis/selftest.php, Clang Static Analyzer)
+        run: php tools/analysis/selftest.php --analyzers=csa --require=csa
+
+  codechecker:
+    name: codechecker (clangsa, CTU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: clang
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (no-op when restored from the cache)
+        run: bash tools/ci/install-llvm.sh "$LLVM_VERSION" "$HOME/llvm"
+
+      - name: Save the LLVM cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Put LLVM on PATH
+        run: echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: Install CodeChecker ${{ env.CODECHECKER_VERSION }} (pip, pinned)
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/codechecker-venv"
+          "$RUNNER_TEMP/codechecker-venv/bin/python" -m pip install --disable-pip-version-check --no-input "codechecker==${CODECHECKER_VERSION}"
+          echo "$RUNNER_TEMP/codechecker-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Configure and build the analysis amalgamation
+        run: |
+          set -euo pipefail
+          cmake --preset analysis
+          cmake --build --preset analysis
+
+      # tools/analysis/codechecker.skip keeps the C tests and the negative compile tests (the
+      # translation units under tests/) out of the analysis; the product code is analysed.
+      - name: CodeChecker analyze (CTU)
+        run: |
+          set -euo pipefail
+          CodeChecker version
+          CodeChecker analyze out/analysis/compile_commands.json --ctu --analyzers clangsa \
+            --ignore tools/analysis/codechecker.skip -o out/codechecker
+
+      - name: CodeChecker parse (exit code is the gate)
+        run: |
+          set -uo pipefail
+          rc=0
+          CodeChecker parse out/codechecker || rc=$?
+          CodeChecker parse out/codechecker --export html --output out/codechecker-html > /dev/null || true
+          exit "$rc"
+
+      - name: Upload CodeChecker reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codechecker-reports
+          path: out/codechecker-html
+          if-no-files-found: ignore
+          retention-days: 14
+
+  gcc-analyzer:
+    name: gcc-analyzer (-fanalyzer)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC: gcc-14
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP (selftest runner)
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ env.PHP_BRANCH }}
+          tools: none
+          coverage: none
+
+      - name: Configure and build (analyzer diagnostics are errors in this preset)
+        run: |
+          set -euo pipefail
+          gcc-14 --version
+          cmake --preset gcc-analyzer
+          cmake --build --preset gcc-analyzer
+
+      - name: Analyser fixtures (tools/analysis/selftest.php, gcc -fanalyzer)
+        run: php tools/analysis/selftest.php --analyzers=gcc --require=gcc
+
+  cppcheck:
+    name: cppcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cppcheck (Ubuntu 24.04 package, version pinned by a check)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cppcheck
+          got="$(cppcheck --version)"
+          echo "$got"
+          test "$got" = "Cppcheck ${CPPCHECK_VERSION}" || { echo "expected Cppcheck ${CPPCHECK_VERSION}; the runner package moved, re-pin this job" >&2; exit 1; }
+
+      - name: cppcheck (core and kernels)
+        run: |
+          set -euo pipefail
+          cppcheck --library=tools/analysis/numpower.cfg \
+            --check-level=exhaustive --error-exitcode=1 \
+            --enable=warning,portability,performance --inline-suppr \
+            --language=c --std=c11 -j "$(nproc)" \
+            -I src/core -I src/kernels -I src/generated \
+            src/core src/kernels
+
+      - name: Set up PHP (selftest runner)
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ env.PHP_BRANCH }}
+          tools: none
+          coverage: none
+
+      - name: Analyser fixtures (tools/analysis/selftest.php, cppcheck)
+        run: php tools/analysis/selftest.php --analyzers=cppcheck --require=cppcheck
+
+  msvc-analyze:
+    name: msvc-analyze
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Developer command prompt (x64)
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Core (msvc-analyze preset, SARIF output)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --preset msvc-analyze
+          if ($LASTEXITCODE -ne 0) { throw "configure failed with exit code $LASTEXITCODE" }
+          cmake --build --preset msvc-analyze
+          if ($LASTEXITCODE -ne 0) { throw "build failed with exit code $LASTEXITCODE" }
+
+      - name: Gate the core SARIF (zero results)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem -Path 'out/msvc-analyze' -Recurse -Filter '*.sarif' -ErrorAction SilentlyContinue)
+          if ($files.Count -eq 0) { throw 'no SARIF files were produced; the analysis did not run' }
+          $total = 0
+          foreach ($f in $files) {
+            $doc = Get-Content -Raw -LiteralPath $f.FullName | ConvertFrom-Json
+            foreach ($run in $doc.runs) {
+              if ($null -ne $run.results) { $total += @($run.results).Count }
+            }
+          }
+          Write-Host "SARIF files: $($files.Count); results: $total"
+          if ($total -gt 0) { throw "msvc-analyze reported $total result(s)" }
+
+      - name: Fetch the PHP 8.6 NTS devel pack (branch entry, no hash snapshot in CI)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/dev/fetch-php-windows.ps1 -CacheDir (Join-Path $env:RUNNER_TEMP 'php-cache') -Versions $env:PHP_BRANCH -Ts nts
+          if ($LASTEXITCODE -ne 0) { throw "fetch-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Binding (tools/analysis/msvc-analyze.ps1)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cache = Join-Path $env:RUNNER_TEMP 'php-cache'
+          $devel = Get-ChildItem (Join-Path $cache 'devel') -Directory | Where-Object { $_.Name -like '*-nts' } | Select-Object -First 1
+          if ($null -eq $devel) { throw 'devel pack directory not found' }
+          $global:LASTEXITCODE = 0
+          & tools/analysis/msvc-analyze.ps1 -Devel $devel.FullName -Ts nts
+          if ($LASTEXITCODE -ne 0) { throw "msvc-analyze.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Set up PHP (selftest runner)
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ env.PHP_BRANCH }}
+          tools: none
+          coverage: none
+
+      # cl comes from the developer command prompt step above.
+      - name: Analyser fixtures (tools/analysis/selftest.php, cl /analyze)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          php tools/analysis/selftest.php --analyzers=msvc --require=msvc
+          if ($LASTEXITCODE -ne 0) { throw "selftest.php failed with exit code $LASTEXITCODE" }
+
+      - name: Upload SARIF
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msvc-analyze-sarif
+          path: |
+            out/msvc-analyze/**/*.sarif
+            out/**/msvc-analyze*.sarif
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The queries come from tools/analysis/codeql/codeql-config.yml: the custom pack
+  # numpower/queries and the stock security-and-quality suite (both gate: any result fails
+  # the job). The allocator model pack tools/analysis/codeql-models (numpower/models) is
+  # what lets the stock use-after-free, double-free and never-freed queries see NumPower's
+  # allocators; the action has no input for it, so the two CodeQL CLI options reach the
+  # query run through CODEQL_ACTION_EXTRA_OPTIONS (keys are the CLI command words). The CLI
+  # is the bundle linked to the pinned action version (CodeQL 2.27.7, which ships the
+  # codeql/cpp-all 12.4.2 that tools/analysis/codeql/qlpack.yml depends on).
+  codeql:
+    name: codeql (custom queries, security-and-quality, allocator models)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: clang
+    # security-events: write is needed only here, to upload to code scanning.
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (no-op when restored from the cache)
+        run: bash tools/ci/install-llvm.sh "$LLVM_VERSION" "$HOME/llvm"
+
+      - name: Save the LLVM cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Put LLVM on PATH
+        run: echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: Set up PHP (headers for the binding)
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ env.PHP_BRANCH }}
+          tools: none
+          coverage: none
+
+      - name: Initialize CodeQL (manual build mode)
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: c-cpp
+          build-mode: manual
+          config-file: tools/analysis/codeql/codeql-config.yml
+
+      # CodeQL ignores the paths and paths-ignore settings of its configuration for C and C++:
+      # whatever the traced build compiles is what gets analysed. The traced build is therefore
+      # limited to the product targets (ndcore: src/core, src/kernels; nd_php_check: src/php), so
+      # that the database does not hold the C tests, the vendored utest.h or the fuzz replay driver.
+      - name: Build with clang-dev (traced by CodeQL)
+        run: |
+          set -euo pipefail
+          inc="$(php-config --includes | sed -e 's/-I//g' -e 's/^ *//' -e 's/ *$//' -e 's/  */;/g')"
+          cmake --preset clang-dev "-DND_PHP_INCLUDE_DIRS=${inc}"
+          cmake --build --preset clang-dev --clean-first --target ndcore nd_php_check
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        env:
+          CODEQL_ACTION_EXTRA_OPTIONS: '{"database":{"run-queries":["--additional-packs=${{ github.workspace }}/tools/analysis/codeql-models","--model-packs=numpower/models"]}}'
+        with:
+          category: /language:c-cpp
+          output: out/codeql-sarif
+          # Pull requests from forks get a read-only token and cannot upload.
+          upload: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'never' || 'always' }}
+
+      - name: Gate the SARIF (no results from the custom pack or the stock suite)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(out/codeql-sarif/*.sarif)
+          test "${#files[@]}" -gt 0 || { echo "no SARIF produced" >&2; exit 1; }
+          n="$(jq -s '[.[].runs[].results[]?] | length' "${files[@]}")"
+          echo "CodeQL results: $n"
+          if [ "$n" -ne 0 ]; then
+            jq -r '.runs[].results[]? | "\(.ruleId): \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)"' "${files[@]}"
+            exit 1
+          fi
+
+      - name: Upload CodeQL SARIF
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codeql-sarif
+          path: out/codeql-sarif
+          if-no-files-found: ignore
+          retention-days: 14
+
+  hygiene:
+    name: hygiene (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            preset: gcc-dev
+            format: elf
+            toolset: gcc
+            cc: gcc-14
+          - os: macos-15
+            preset: appleclang-dev
+            format: macho
+            toolset: clang
+            cc: clang
+          - os: windows-2025
+            preset: msvc-dev
+            format: coff
+            toolset: msvc
+            cc: cl
+    env:
+      PRESET: ${{ matrix.preset }}
+      OBJ_FORMAT: ${{ matrix.format }}
+      TOOLSET: ${{ matrix.toolset }}
+      # Read by the gcc and appleclang presets; the msvc preset names cl itself.
+      CC: ${{ matrix.cc }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ env.PHP_BRANCH }}
+          tools: none
+          coverage: none
+
+      - name: Developer command prompt (x64)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }} (llvm-nm for COFF)
+        if: runner.os == 'Windows'
+        id: llvm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\np\llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.ps1') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }} (no-op when restored from the cache)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/ci/install-llvm.ps1 $env:LLVM_VERSION 'C:\np\llvm'
+          if ($LASTEXITCODE -ne 0) { throw "install-llvm.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Save the LLVM cache
+        if: runner.os == 'Windows' && steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\np\llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/ci/install-llvm.ps1') }}
+
+      - name: Put LLVM on PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -LiteralPath $env:GITHUB_PATH -Value 'C:\np\llvm\bin'
+
+      - name: Build ndcore (${{ matrix.preset }})
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --preset "$PRESET"
+          cmake --build --preset "$PRESET" --target ndcore
+
+      - name: Build ndcore (${{ matrix.preset }}, Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --preset $env:PRESET
+          if ($LASTEXITCODE -ne 0) { throw "configure failed with exit code $LASTEXITCODE" }
+          cmake --build --preset $env:PRESET --target ndcore
+          if ($LASTEXITCODE -ne 0) { throw "build failed with exit code $LASTEXITCODE" }
+
+      - name: Locate the ndcore library
+        id: lib
+        shell: bash
+        run: |
+          set -euo pipefail
+          lib="$(find "out/${PRESET}" -type f \( -name 'libndcore.a' -o -name 'ndcore.lib' -o -name 'libndcore.lib' \) | sed -n '1p')"
+          test -n "$lib" || { echo "ndcore library not found under out/${PRESET}" >&2; exit 1; }
+          echo "ndcore library: $lib"
+          echo "path=$lib" >> "$GITHUB_OUTPUT"
+
+      - name: check_globals (${{ matrix.format }})
+        shell: bash
+        env:
+          NDCORE_LIB: ${{ steps.lib.outputs.path }}
+        run: php tools/ci/check_globals.php --obj "$NDCORE_LIB" --format "$OBJ_FORMAT" --allow tools/ci/globals-allow.txt
+
+      - name: check_no_zend_symbols
+        shell: bash
+        env:
+          NDCORE_LIB: ${{ steps.lib.outputs.path }}
+        run: |
+          set -euo pipefail
+          nm_args=()
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            nm_args=(--nm "$(command -v llvm-nm)")
+          fi
+          # The ${arr[@]+...} form keeps an empty array legal under set -u on bash 3.2 (macOS).
+          php tools/ci/check_no_zend_symbols.php --lib "$NDCORE_LIB" ${nm_args[@]+"${nm_args[@]}"}
+
+      - name: check_bans
+        shell: bash
+        run: php tools/ci/check_bans.php
+
+      # tools/ci/check_phpt.php: header, banned items and the live-object epilogue of every phpt.
+      - name: check_phpt
+        shell: bash
+        run: |
+          set -euo pipefail
+          php tools/ci/check_phpt.php --self-test
+          php tools/ci/check_phpt.php
+
+      # --isa: every kernel translation unit carries exactly the flag of its tier and no other
+      # unit carries an instruction-set flag. The kernel tiers are x86-64 ones, so the macOS
+      # (arm64) row checks the floating-point flags only.
+      - name: check_fp_flags (compilation database)
+        shell: bash
+        run: |
+          set -euo pipefail
+          isa=()
+          if [ "$RUNNER_OS" != macOS ]; then isa=(--isa); fi
+          php tools/ci/check_fp_flags.php --compile-db "out/${PRESET}/compile_commands.json" --toolset "$TOOLSET" ${isa[@]+"${isa[@]}"}
+
+      - name: Build the extension with phpize (Linux) for the build log
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-ext.sh --php-config "$(command -v php-config)" --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext-hygiene" --cc gcc-14
+
+      - name: check_fp_flags (phpize build log)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: php tools/ci/check_fp_flags.php --build-log "$RUNNER_TEMP/ext-hygiene/build.log" --toolset gcc --isa
+
+      - name: Fetch official PHP 8.6 NTS and php-sdk (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & tools/dev/fetch-php-windows.ps1 -CacheDir 'C:\np\fetch' -Versions $env:PHP_BRANCH -Ts nts
+          if ($LASTEXITCODE -ne 0) { throw "fetch-php-windows.ps1 failed with exit code $LASTEXITCODE" }
+          $sdk = 'C:\np\sdk'
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch $env:PHP_SDK_TAG https://github.com/php/php-sdk-binary-tools.git $sdk
+          if ($LASTEXITCODE -ne 0) { throw 'php-sdk clone failed' }
+          $head = (git -C $sdk rev-parse HEAD).Trim()
+          if ($head -ne $env:PHP_SDK_COMMIT) { throw "php-sdk commit mismatch: $head" }
+
+      - name: Build the extension with nmake (Windows) for the build log
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $php = Get-ChildItem 'C:\np\fetch\php' -Directory | Where-Object { $_.Name -like '*-nts' } | Select-Object -First 1
+          $devel = Get-ChildItem 'C:\np\fetch\devel' -Directory | Where-Object { $_.Name -like '*-nts' } | Select-Object -First 1
+          if ($null -eq $php -or $null -eq $devel) { throw 'official PHP or devel pack not found' }
+          $global:LASTEXITCODE = 0
+          & tools/ci/build-ext-windows.ps1 -Devel $devel.FullName -Php $php.FullName -Sdk 'C:\np\sdk' `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'ext-hygiene') -Toolset msvc
+          if ($LASTEXITCODE -ne 0) { throw "build-ext-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: check_fp_flags (nmake build log)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: php tools/ci/check_fp_flags.php --build-log "$RUNNER_TEMP/ext-hygiene/build.log" --toolset msvc --isa

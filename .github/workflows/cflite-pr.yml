@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#ci-matrix
+# References: ClusterFuzzLite documentation, "Running ClusterFuzzLite" > GitHub Actions (PR fuzzing)
+#
+# Code-change fuzzing of the C core on every pull request: build the fuzz targets
+# from .clusterfuzzlite/ with AddressSanitizer and fuzz the code that the pull
+# request touches for 600 seconds.
+#
+# Corpus storage: no storage repository is configured. Per the ClusterFuzzLite
+# documentation, corpora and coverage reports are then kept as GitHub Actions
+# artifacts, and the default workflow token is enough (no personal access token).
+# The jobs therefore need read access to Actions artifacts as well as contents.
+#
+# Known gap: the two ClusterFuzzLite actions are Docker actions whose action.yml
+# refers to gcr.io/oss-fuzz-base images by the mutable tag v1; the tag cannot be
+# pinned from this file. The upstream repository publishes only the moving tag v1,
+# so the commit below is the peeled commit of that tag at authoring time.
+name: cflite-pr
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz-pr:
+    name: cflite-pr (address)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Build fuzzers (address)
+        id: build
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c
+          sanitizer: address
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run fuzzers (code-change, 600 seconds)
+        id: run
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: c
+          sanitizer: address
+          mode: code-change
+          fuzz-seconds: 600
+          github-token: ${{ secrets.GITHUB_TOKEN }}

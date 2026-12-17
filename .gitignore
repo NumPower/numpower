@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#build-options
+# References: none
+#
 *.lo
 *.la
 .libs
@@ -55,3 +60,30 @@ composer.lock
 vendor
 # Benchmark raw results of the new layout (build/ is already covered by "build" above)
 /benchmarks/results/*.raw
+
+# Local build outputs: CMake binary directories, one per preset (out/<preset>), and the PHP source
+# builds and caches of the tools/ci scripts.
+/out/
+
+# tools/stub/gen_arginfo.php mirrors the composer copy of PHP-Parser next to gen_stub.php,
+# so gen_stub never downloads it. gen_stub's own install lock is listed for completeness.
+/tools/third_party/php-src/PHP-Parser-*/
+/tools/third_party/php-src/PHP-Parser-install-lock
+
+# Leftovers of an in-tree phpize/configure run. The Windows output directories are
+# anchored to the repository root so they cannot hide a source directory of the
+# same name (Git ignores case on Windows).
+configure.bat
+configure.js
+config.nice*
+/x64/
+/Release/
+/Release_TS/
+/Debug/
+/Debug_TS/
+
+# Caches and tool installs of the PHP static analysers.
+.phpstan-cache/
+.psalm-cache/
+/tools/phpstan/vendor/
+/tools/psalm/vendor/

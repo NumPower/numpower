@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#warnings
+# References: LLVM clang-tidy documentation (InheritParentConfig, check selection); PHP Zend API
+#             headers (ZEND_PARSE_PARAMETERS_START, ZEND_DECLARE_MODULE_GLOBALS, zend_module_entry)
+#
+# clang-tidy profile of the PHP binding (src/php, including src/php/spike). It inherits the root
+# .clang-tidy (same checks, errors for every diagnostic, header filter limited to src/) and drops
+# the checks below, each for a reason that comes from the Zend API and not from taste. The binding
+# is checked through the nd_php_check target (docs/spec/build.md#warnings):
+#
+#   run-clang-tidy -p out/<preset> -quiet -warnings-as-errors='*' src/php
+#
+# Dropped:
+#   cppcoreguidelines-init-variables: the parameter-parsing macros (Z_PARAM_*) fill locals that the function declares bare.
+#   cppcoreguidelines-avoid-non-const-global-variables: the Zend API needs mutable globals (module entry, class entries, handler tables, module globals).
+InheritParentConfig: true
+Checks: '-cppcoreguidelines-init-variables,-cppcoreguidelines-avoid-non-const-global-variables'

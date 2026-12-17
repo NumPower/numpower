@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#file-headers
+# References: none
+#
 # Git attributes for NumPower.
 
 # Defaults: Git detects text files and stores them with LF line endings.
@@ -7,6 +12,9 @@
 *.sh  text eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
+
+# PowerShell scripts keep CRLF (Windows PowerShell 5.1 is the baseline).
+*.ps1 text eol=crlf
 
 # Binary formats are never converted or diffed as text.
 *.png binary
@@ -23,8 +31,27 @@ src/generated/**  text eol=lf
 docs/generated/** text eol=lf
 tests/fixtures/** text eol=lf
 
+# phpt expectations are compared byte for byte by run-tests.php; the stub and its
+# generated arginfo header are byte-compared by tools/stub/gen_arginfo.php --check.
+*.phpt text eol=lf
+/stubs/** text eol=lf
+/src/php/numpower_arginfo.h text eol=lf
+
+# Fuzz corpora and regression inputs are raw bytes.
+/tests/fuzz/corpus/**      binary
+/tests/fuzz/regressions/** binary
+
+# Vendored third-party files must stay byte-identical to upstream (their sha256 is
+# recorded in third_party/MANIFEST.json): -text switches off every end-of-line conversion
+# for them, overriding the "* text=auto" default.
+/tools/third_party/**   -text
+/tests/c/third_party/** -text
+
 # Excluded from release archives (`git archive`, Composer/PIE dist).
 /legacy            export-ignore
 /benchmarks        export-ignore
 /tools/third_party export-ignore
 /tools/ci          export-ignore
+/tools/dev         export-ignore
+/tests/spike       export-ignore
+/.clusterfuzzlite  export-ignore

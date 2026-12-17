@@ -1,0 +1,9 @@
+{
+  "absolute": true,
+  "mode": "mild",
+  "format": ["c"],
+  "formatsExts": { "c": ["c", "h", "src"] },
+  "ignore": ["**/numpower_arginfo.h"],
+  "reporters": ["json"],
+  "silent": true
+}

@@ -1,0 +1,588 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#ci-matrix
+# References: GitHub Actions workflow syntax; setup-php and php-windows-builder READMEs
+#
+# Extension builds and phpt runs on the official PHP builds of every platform.
+#
+#   ext-linux              setup-php PHP 8.4-8.6 (+ master), NTS/ZTS, gcc-14 and LLVM clang,
+#                          x86_64 and aarch64, JIT off / tracing / function
+#   ext-macos              the same on macos-15 with Apple clang
+#   ext-windows-official   php-windows-builder: official devel packs, MSVC, JIT off / tracing
+#   ext-windows-clangcl    PHP 8.6 NTS devel pack + LLVM clang-cl through build-ext-windows.ps1
+#   stub-checks            reserved names; arginfo regeneration without network access
+#   codegen-fresh          generator check on both OSes and inside an offline container
+#   analysers              PHPStan extension (PHP 8.4 and 8.6) and Psalm plugin (PHP 8.4 and 8.5)
+#                          on tests/tools/sample.php, each with a control run that must fail
+#
+# The suite runs with the gmp and bcmath extensions available (GMP and BcMath\Number
+# delegation tests): Unix rows pass --with-ext to run-phpt.sh, the clang-cl row passes -WithExt
+# to run-phpt-windows.ps1, and php-windows-builder rows pass -d extension=gmp to the runner
+# (bcmath is built into the official Windows builds).
+#
+# Supported PHP versions: 8.4 from 8.4.28, 8.5 from 8.5.13, 8.6 and later (PHP master rows may
+# fail without failing the workflow). PHP 8.3 is no longer supported and has no row here; the
+# nightly job version-floor-refusal shows that the module does not load into it.
+#
+# Minimum PHP patch releases (docs/spec/binding.md#version-gates): the module refuses to start on
+# PHP 8.4 below 8.4.28 and PHP 8.5 below 8.5.13, because the JIT of those releases mishandles
+# errors thrown during property increments. The rows that use setup-php check that their branch
+# resolved to at least that release. php-windows-builder takes the newest release of the branch;
+# its build and test run would show the refusal if it ever resolved lower.
+#
+# Known gap: php/php-windows-builder calls actions/checkout, actions/cache and
+# actions/upload-artifact by mutable tag inside its own composite action, so those
+# three are not pinned by this repository. Its checkout step is skipped here because
+# the workspace is already checked out.
+#
+# setup-php 2.41.0 installs PHP 8.6 as a stable release; PHP 8.7 (master) is still a nightly
+# build of master, so the master rows may fail without failing the workflow. ZTS comes from
+# setup-php's phpts flag (an env variable; documented for all platforms).
+#
+# Runner labels are listed in the actions/runner-images README. PHP 8.6 builds use the Visual
+# Studio 2026 image, which is the windows-2025 label (the windows-2025-vs2026 label is being
+# retired in favour of it); PHP 8.4 and 8.5 use windows-2022. The shell scripts are started
+# through bash, so a missing executable bit cannot break a job.
+
+name: build
+
+on:
+  push:
+    branches: [core-refactor, 'ci/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLVM_VERSION: '23.1.7'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ext-linux:
+    name: ext-linux (${{ matrix.os }}, php ${{ matrix.php }} ${{ matrix.ts }}, ${{ matrix.cc }}, ${{ matrix.variant }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.php == '8.7' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        php: ['8.4', '8.5', '8.6']
+        ts: [nts, zts]
+        cc: [gcc-14, clang]
+        variant: [default]
+        include:
+          # One hardened-configuration row per OS.
+          - { os: ubuntu-24.04, php: '8.6', ts: nts, cc: gcc-14, variant: hardening }
+          - { os: ubuntu-24.04-arm, php: '8.6', ts: nts, cc: gcc-14, variant: hardening }
+          # PHP master (setup-php 8.7 nightly): informational.
+          - { os: ubuntu-24.04, php: '8.7', ts: nts, cc: gcc-14, variant: master }
+          - { os: ubuntu-24.04, php: '8.7', ts: zts, cc: gcc-14, variant: master }
+          - { os: ubuntu-24.04-arm, php: '8.7', ts: nts, cc: gcc-14, variant: master }
+          - { os: ubuntu-24.04-arm, php: '8.7', ts: zts, cc: gcc-14, variant: master }
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP ${{ matrix.php }} (${{ matrix.ts }})
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: gmp, bcmath
+          tools: none
+          coverage: none
+        env:
+          # A flag, not an input: setup-php reads it from the environment (nts, ts or zts).
+          phpts: ${{ matrix.ts }}
+
+      - name: Check the PHP flavour and the minimum patch release
+        env:
+          WANT_ZTS: ${{ matrix.ts == 'zts' && '1' || '0' }}
+        run: |
+          php -v
+          php-config --version
+          php-config --php-binary
+          php-config --extension-dir
+          test "$(php -n -r 'echo (int) PHP_ZTS;')" = "$WANT_ZTS"
+          test "$("$(php-config --php-binary)" -n -r 'echo (int) PHP_ZTS;')" = "$WANT_ZTS"
+          # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
+          # a branch name that resolves to an older patch release fails here, with the reason.
+          php -n -r 'exit(PHP_VERSION_ID >= ([804 => 80428, 805 => 80513][intdiv(PHP_VERSION_ID, 100)] ?? 0) ? 0 : 1);' || {
+            echo "PHP $(php -n -r 'echo PHP_VERSION;') is below the minimum patch release of its branch (8.4.28, 8.5.13)" >&2
+            exit 1
+          }
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        if: matrix.cc == 'clang'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VERSION }}-${{ hashFiles('tools/ci/install-llvm.sh') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }}
+        if: matrix.cc == 'clang'
+        run: bash tools/ci/install-llvm.sh "$LLVM_VERSION" "$RUNNER_TEMP/llvm"
+
+      - name: Build the extension
+        env:
+          CC_ROW: ${{ matrix.cc }}
+          HARDENING: ${{ matrix.variant == 'hardening' && '--enable-numpower-hardening' || '' }}
+        run: |
+          if [ "$CC_ROW" = clang ]; then cc="$RUNNER_TEMP/llvm/bin/clang"; else cc="$CC_ROW"; fi
+          bash tools/ci/build-ext.sh \
+            --php-config "$(command -v php-config)" \
+            --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext" \
+            --cc "$cc" \
+            --configure-args "--enable-numpower --enable-numpower-dev $HARDENING"
+
+      - name: phpt, JIT off
+        run: |
+          bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext" \
+            --jit off --with-ext gmp --with-ext bcmath --report-dir "$RUNNER_TEMP/phpt-report/off"
+
+      - name: phpt, JIT tracing
+        run: |
+          bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext" \
+            --jit tracing --with-ext gmp --with-ext bcmath --report-dir "$RUNNER_TEMP/phpt-report/tracing"
+
+      - name: phpt, JIT function
+        run: |
+          bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext" \
+            --jit function --with-ext gmp --with-ext bcmath --report-dir "$RUNNER_TEMP/phpt-report/function"
+
+      - name: Upload build log and phpt evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ext-linux-${{ matrix.os }}-php${{ matrix.php }}-${{ matrix.ts }}-${{ matrix.cc }}-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/ext/build.log
+            ${{ runner.temp }}/ext/configure.log
+            ${{ runner.temp }}/phpt-report
+          if-no-files-found: ignore
+          retention-days: 7
+
+  ext-macos:
+    name: ext-macos (php ${{ matrix.php }} ${{ matrix.ts }}, Apple clang)
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.4', '8.5', '8.6']
+        ts: [nts, zts]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP ${{ matrix.php }} (${{ matrix.ts }})
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: gmp, bcmath
+          tools: none
+          coverage: none
+        env:
+          # A flag, not an input: setup-php reads it from the environment (nts, ts or zts).
+          phpts: ${{ matrix.ts }}
+
+      - name: Check the PHP flavour, the minimum patch release and that phpize can run
+        env:
+          WANT_ZTS: ${{ matrix.ts == 'zts' && '1' || '0' }}
+        run: |
+          php -v
+          php-config --version
+          php-config --php-binary
+          php-config --extension-dir
+          test "$(php -n -r 'echo (int) PHP_ZTS;')" = "$WANT_ZTS"
+          test "$("$(php-config --php-binary)" -n -r 'echo (int) PHP_ZTS;')" = "$WANT_ZTS"
+          # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
+          # a branch name that resolves to an older patch release fails here, with the reason.
+          php -n -r 'exit(PHP_VERSION_ID >= ([804 => 80428, 805 => 80513][intdiv(PHP_VERSION_ID, 100)] ?? 0) ? 0 : 1);' || {
+            echo "PHP $(php -n -r 'echo PHP_VERSION;') is below the minimum patch release of its branch (8.4.28, 8.5.13)" >&2
+            exit 1
+          }
+          command -v autoconf >/dev/null 2>&1 || brew install autoconf
+
+      - name: Build the extension (Apple clang)
+        run: |
+          bash tools/ci/build-ext.sh \
+            --php-config "$(command -v php-config)" \
+            --src "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/ext" \
+            --cc /usr/bin/clang \
+            --configure-args "--enable-numpower --enable-numpower-dev"
+
+      - name: phpt, JIT off
+        run: |
+          bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext" \
+            --jit off --with-ext gmp --with-ext bcmath --report-dir "$RUNNER_TEMP/phpt-report/off"
+
+      - name: phpt, JIT tracing
+        run: |
+          bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext" \
+            --jit tracing --with-ext gmp --with-ext bcmath --report-dir "$RUNNER_TEMP/phpt-report/tracing"
+
+      - name: phpt, JIT function
+        run: |
+          bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext" \
+            --jit function --with-ext gmp --with-ext bcmath --report-dir "$RUNNER_TEMP/phpt-report/function"
+
+      - name: Upload build log and phpt evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ext-macos-php${{ matrix.php }}-${{ matrix.ts }}
+          path: |
+            ${{ runner.temp }}/ext/build.log
+            ${{ runner.temp }}/ext/configure.log
+            ${{ runner.temp }}/phpt-report
+          if-no-files-found: ignore
+          retention-days: 7
+
+  ext-windows-official:
+    name: ext-windows-official (php ${{ matrix.php }} ${{ matrix.ts }}, JIT ${{ matrix.jit }})
+    # 8.4 and 8.5 build with the VS 2022 toolset on windows-2022 (the action
+    # installs a missing toolset); 8.6 needs the Visual Studio 2026 image (windows-2025).
+    # Known gap (see the file header): php-windows-builder uses an unpinned
+    # actions/checkout internally.
+    runs-on: ${{ matrix.php == '8.6' && 'windows-2025' || 'windows-2022' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.4', '8.5', '8.6']
+        ts: [nts, ts]
+        jit: [off, tracing]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # extension-ref is only a label here: the workspace already holds config.w32, so
+      # the action builds this checkout. The label keeps the artifact names of the
+      # JIT-off and JIT-tracing rows apart (the action names artifacts from php
+      # version, ts and ref only, and upload-artifact refuses duplicates).
+      # test-runner-args replaces the action's default runner flags, so every row repeats the
+      # defaults (to keep --show-diff and the slow-test report) and adds -d extension=gmp: the
+      # GMP delegation test needs it, and the official build ships gmp as a shared extension.
+      # The tracing rows also set opcache.file_update_protection=0: without it opcache skips
+      # files written less than two seconds ago, which is every test file, and the JIT would
+      # never compile anything.
+      - name: Build and test with php-windows-builder
+        uses: php/php-windows-builder/extension@227d3cb94e4fd9e9ab9459020df2394ee9a00eb4 # 1.10.0
+        with:
+          php-version: ${{ matrix.php }}
+          arch: x64
+          ts: ${{ matrix.ts }}
+          args: --enable-numpower --enable-numpower-dev
+          run-tests: true
+          extension-ref: jit-${{ matrix.jit }}
+          test-opcache-mode: ${{ matrix.jit == 'tracing' && 'on' || 'off' }}
+          test-runner-args: ${{ matrix.jit == 'tracing' && '-d opcache.jit=tracing -d opcache.jit_buffer_size=64M -d opcache.file_update_protection=0 -d extension=gmp -d open_basedir= -d output_buffering=0 -q --offline --show-diff --show-slow 1000 --set-timeout 120 -g FAIL,XFAIL,BORK,WARN,LEAK,SKIP' || '-d extension=gmp -d open_basedir= -d output_buffering=0 -q --offline --show-diff --show-slow 1000 --set-timeout 120 -g FAIL,XFAIL,BORK,WARN,LEAK,SKIP' }}
+
+  ext-windows-clangcl:
+    name: ext-windows-clangcl (php 8.6 nts, LLVM clang-cl)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the official PHP 8.6 NTS build and devel pack
+        shell: pwsh
+        run: |
+          # A branch entry: CI has no hash snapshot, the script verifies the live file's hash.
+          ./tools/dev/fetch-php-windows.ps1 -CacheDir (Join-Path $env:RUNNER_TEMP 'php-cache') -Versions 8.6 -Ts nts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Fetch the PHP SDK (pinned commit of tag php-sdk-2.9.0)
+        run: |
+          sdk="$RUNNER_TEMP/php-sdk"
+          git init --quiet "$sdk"
+          git -C "$sdk" remote add origin https://github.com/php/php-sdk-binary-tools.git
+          git -C "$sdk" fetch --quiet --depth 1 origin 81b356186db123ce9cd65149cee4683211a59ebd
+          git -C "$sdk" checkout --quiet FETCH_HEAD
+          test "$(git -C "$sdk" rev-parse HEAD)" = 81b356186db123ce9cd65149cee4683211a59ebd
+
+      - name: Restore LLVM ${{ env.LLVM_VERSION }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\llvm
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VERSION }}-${{ hashFiles('tools/ci/install-llvm.ps1') }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }}
+        shell: pwsh
+        run: |
+          ./tools/ci/install-llvm.ps1 $env:LLVM_VERSION (Join-Path $env:RUNNER_TEMP 'llvm')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # config.w32 adds /DENABLE_INTSAFE_SIGNED_FUNCTIONS under clang-cl; no define is passed here.
+      - name: Build the extension with clang-cl
+        id: build
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP 'php-cache'
+          $php = Get-ChildItem -LiteralPath (Join-Path $cache 'php') -Directory -Filter '8.6.*-nts' | Select-Object -First 1
+          if (-not $php) { throw 'no 8.6 NTS build in the cache' }
+          $ver = $php.Name -replace '-nts$', ''
+          $out = Join-Path $env:RUNNER_TEMP 'ext-clangcl'
+          ./tools/ci/build-ext-windows.ps1 `
+            -Devel (Join-Path $cache ('devel\' + $php.Name)) `
+            -Php $php.FullName `
+            -Sdk (Join-Path $env:RUNNER_TEMP 'php-sdk') `
+            -OutDir $out `
+            -Toolset clang `
+            -LlvmBin (Join-Path $env:RUNNER_TEMP 'llvm\bin')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dll = Get-ChildItem -LiteralPath $out -Recurse -Filter php_numpower.dll | Select-Object -First 1
+          if (-not $dll) { throw 'php_numpower.dll was not produced' }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ('php=' + $php.FullName)
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ('dll=' + $dll.FullName)
+          Add-Content -Path $env:GITHUB_OUTPUT -Value ('runtests=' + (Join-Path $cache ('runtests\' + $ver + '\run-tests.php')))
+
+      - name: phpt, JIT off
+        shell: pwsh
+        env:
+          PHP_DIR: ${{ steps.build.outputs.php }}
+          EXT_DLL: ${{ steps.build.outputs.dll }}
+          RUN_TESTS: ${{ steps.build.outputs.runtests }}
+        run: |
+          ./tools/ci/run-phpt-windows.ps1 -Php (Join-Path $env:PHP_DIR 'php.exe') -RunTests $env:RUN_TESTS `
+            -Ext $env:EXT_DLL -ExtDir (Join-Path $env:PHP_DIR 'ext') -Jit off -Opcache off -WithExt gmp `
+            -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-report\off')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: phpt, JIT tracing
+        shell: pwsh
+        env:
+          PHP_DIR: ${{ steps.build.outputs.php }}
+          EXT_DLL: ${{ steps.build.outputs.dll }}
+          RUN_TESTS: ${{ steps.build.outputs.runtests }}
+        run: |
+          ./tools/ci/run-phpt-windows.ps1 -Php (Join-Path $env:PHP_DIR 'php.exe') -RunTests $env:RUN_TESTS `
+            -Ext $env:EXT_DLL -ExtDir (Join-Path $env:PHP_DIR 'ext') -Jit tracing -Opcache on -WithExt gmp `
+            -ReportDir (Join-Path $env:RUNNER_TEMP 'phpt-report\tracing')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload build log and phpt evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ext-windows-clangcl
+          path: |
+            ${{ runner.temp }}\ext-clangcl\build.log
+            ${{ runner.temp }}\phpt-report
+          if-no-files-found: ignore
+          retention-days: 7
+
+  stub-checks:
+    name: stub-checks (${{ matrix.os }}, php ${{ matrix.php }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, php: '8.4', offline: unshare }
+          - { os: ubuntu-24.04, php: '8.6', offline: unshare }
+          - { os: windows-2025, php: '8.6', offline: proxy }
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          tools: composer:v2
+          coverage: none
+
+      - name: Install the arginfo generator's parser
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Reserved names
+        run: |
+          php tools/stub/check_reserved.php --self-test
+          php tools/stub/check_reserved.php stubs/numpower.stub.php
+
+      # The first run may mirror the parser into tools/third_party; the second one
+      # runs in a network namespace that has no network at all.
+      - name: Arginfo is current
+        if: matrix.offline == 'unshare'
+        run: php tools/stub/gen_arginfo.php --check
+
+      - name: Arginfo is current without network (unshare -n)
+        if: matrix.offline == 'unshare'
+        run: sudo env "PATH=$PATH" unshare --net -- php tools/stub/gen_arginfo.php --check
+
+      - name: Arginfo is current without network (proxy variables only)
+        if: matrix.offline == 'proxy'
+        # Windows environment names are case-insensitive: these also set HTTP_PROXY and HTTPS_PROXY.
+        env:
+          http_proxy: http://127.0.0.1:9
+          https_proxy: http://127.0.0.1:9
+        run: php tools/stub/gen_arginfo.php --check
+
+  codegen-fresh:
+    name: codegen-fresh (${{ matrix.os }}, php ${{ matrix.php }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        php: ['8.4', '8.6']
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          tools: composer:v2
+          coverage: none
+
+      - name: Install the arginfo generator's parser
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Generator output is current (skips while tools/codegen is absent)
+        run: php tools/ci/provenance.php generator
+
+      # php:8.6-cli, index digest as published in the docker-library repo-info
+      # listing for the tag; the container has no network.
+      - name: Generator and arginfo inside an offline container
+        if: runner.os == 'Linux' && matrix.php == '8.6'
+        run: |
+          docker run --rm --network none -v "$GITHUB_WORKSPACE":/src -w /src \
+            php:8.6-cli@sha256:9bc69093cdff73d2dcf12bc34f4c308b8496a27dc3e6a4d0c332877289c6bf13 \
+            php tools/ci/provenance.php generator arginfo
+
+  # PHPStan extension and Psalm plugin (docs/spec/binding.md#analyser-extensions). Each run
+  # analyses tests/tools/sample.php and must report nothing; the control run drops the
+  # extension or the plugin (the stub stays) and must report the operators, which proves
+  # that the tool under test is what silences them. Psalm 6.21.5 refuses PHP 8.6 at
+  # composer install (its php constraint ends at 8.5), so the Psalm rows are 8.4 and 8.5.
+  # composer.lock is not committed: the tools resolve their dependencies at install time,
+  # with phpstan/phpstan and vimeo/psalm pinned to exact versions in their composer.json.
+  # Psalm is installed in tools/psalm only, never at the repository root, so every Psalm
+  # command passes --root=tools/psalm: Psalm looks for the composer autoloader there.
+  analysers:
+    name: analysers (${{ matrix.tool }}, php ${{ matrix.php }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tool: phpstan, php: '8.4' }
+          - { tool: phpstan, php: '8.6' }
+          - { tool: psalm, php: '8.4' }
+          - { tool: psalm, php: '8.5' }
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          tools: composer:v2
+          coverage: none
+
+      - name: Install ${{ matrix.tool }} and the NumPower ${{ matrix.tool == 'phpstan' && 'extension' || 'plugin' }}
+        working-directory: tools/${{ matrix.tool }}
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: PHPStan with the extension (level max, zero errors)
+        if: matrix.tool == 'phpstan'
+        run: |
+          php tools/phpstan/vendor/bin/phpstan --version
+          php tools/phpstan/vendor/bin/phpstan analyse -c tests/tools/phpstan.neon --no-progress
+
+      - name: PHPStan without the extension (control run, must report the operators)
+        if: matrix.tool == 'phpstan'
+        run: |
+          cat > "$RUNNER_TEMP/phpstan-without-extension.neon" <<NEON
+          parameters:
+              level: max
+              paths:
+                  - $GITHUB_WORKSPACE/tests/tools/sample.php
+              scanFiles:
+                  - $GITHUB_WORKSPACE/stubs/numpower.stub.php
+              stubFiles:
+                  - $GITHUB_WORKSPACE/stubs/numpower.stub.php
+              tmpDir: $RUNNER_TEMP/phpstan-cache-control
+          NEON
+          # The raw error format prints messages without identifiers, so the control run uses the JSON
+          # format: every message carries an "identifier" member, and the check counts the messages whose
+          # identifier is binaryOp.invalid (the error PHPStan raises for an operator it cannot type).
+          report="$RUNNER_TEMP/phpstan-without-extension.json"
+          status=0
+          php tools/phpstan/vendor/bin/phpstan analyse -c "$RUNNER_TEMP/phpstan-without-extension.neon" \
+            --no-progress --error-format=json > "$report" || status=$?
+          test "$status" -eq 1 || { echo "expected exit status 1 without the extension, got $status" >&2; head -c 4000 "$report" >&2; exit 1; }
+          invalid="$(php -n -r '
+            $report = json_decode((string) file_get_contents($argv[1]), true, 512, JSON_THROW_ON_ERROR);
+            $n = 0;
+            foreach ($report["files"] ?? [] as $file) {
+                foreach ($file["messages"] ?? [] as $message) {
+                    $n += ($message["identifier"] ?? "") === "binaryOp.invalid" ? 1 : 0;
+                }
+            }
+            echo $n;
+          ' "$report")"
+          test "$invalid" -gt 0 || { echo "no binaryOp.invalid error without the extension" >&2; head -c 4000 "$report" >&2; exit 1; }
+          echo "control run: $invalid binaryOp.invalid errors reported without the extension"
+
+      - name: Psalm with the plugin (error level 1, zero errors)
+        if: matrix.tool == 'psalm'
+        run: |
+          php tools/psalm/vendor/bin/psalm --root=tools/psalm --version
+          php tools/psalm/vendor/bin/psalm --root=tools/psalm -c tests/tools/psalm.xml --no-cache --no-progress
+
+      - name: Psalm without the plugin (control run, must report the operators)
+        if: matrix.tool == 'psalm'
+        run: |
+          cat > "$RUNNER_TEMP/psalm-without-plugin.xml" <<XML
+          <?xml version="1.0"?>
+          <psalm errorLevel="1" resolveFromConfigFile="false" xmlns="https://getpsalm.org/schema/config">
+              <projectFiles>
+                  <file name="$GITHUB_WORKSPACE/tests/tools/sample.php"/>
+              </projectFiles>
+              <stubs>
+                  <file name="$GITHUB_WORKSPACE/stubs/numpower.stub.php"/>
+              </stubs>
+          </psalm>
+          XML
+          report="$RUNNER_TEMP/psalm-without-plugin.txt"
+          status=0
+          php tools/psalm/vendor/bin/psalm --root=tools/psalm -c "$RUNNER_TEMP/psalm-without-plugin.xml" \
+            --no-cache --no-progress > "$report" 2>&1 || status=$?
+          test "$status" -ne 0 || { echo "expected Psalm to report errors without the plugin" >&2; exit 1; }
+          grep -q 'InvalidOperand' "$report" || { echo "no InvalidOperand issue without the plugin" >&2; head -n 40 "$report" >&2; exit 1; }
+          echo "control run: $(grep -c 'InvalidOperand' "$report") invalid operand issues reported without the plugin"

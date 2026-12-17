@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#static-analysis
+# References: GitHub documentation "Customizing your advanced setup for code scanning" (configuration
+#             file: name, disable-default-queries, queries, query-filters; paths are ignored for C and C++);
+#             CodeQL query suites
+#
+# CodeQL configuration for .github/workflows/static.yml (github/codeql-action/init, config-file).
+#
+#   - the custom query pack of this directory (numpower/queries);
+#   - the security-and-quality suite of the standard C and C++ queries, which replaces the default
+#     suite (it contains every query of the default suite).
+#
+# Which files are analysed is not decided here. CodeQL ignores the paths and paths-ignore settings for
+# C and C++ (a database holds every file that the traced build compiles), so this file has no `paths`
+# entry. The traced build in static.yml builds only the targets ndcore and nd_php_check, which are
+# src/core, src/kernels and src/php: that is what keeps the C tests, the vendored utest.h and the
+# fuzz replay driver out of the results.
+#
+# The allocator models for the stock queries are a separate model pack (NdAllocation.qll explains
+# why); the models of this directory serve the custom queries.
+name: NumPower CodeQL
+disable-default-queries: true
+queries:
+  - name: NumPower custom queries
+    uses: ./tools/analysis/codeql
+  - name: Standard security and quality queries
+    uses: security-and-quality
+# Stock queries that report on the current code on purpose. Each exclusion needs a reason, and it
+# goes when the reason goes (issue: none yet; recheck in the CI follow-up of the static-analysis
+# task, when the completed spike is analysed).
+query-filters:
+  # src/kernels/nd_kern_body.h has no include guard by design: every kernel translation unit includes
+  # it once per tier (docs/spec/build.md#isa-tiers).
+  - exclude:
+      id: cpp/missing-header-guard
+  # The comment in src/core/nd_port.h that shows a declaration as a usage example reads as code.
+  - exclude:
+      id: cpp/commented-out-code

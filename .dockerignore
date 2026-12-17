@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 The NumPower contributors
+# Provenance: original        Spec: docs/spec/build.md#fuzzing
+# References: Docker documentation, ".dockerignore file" (exclusion patterns and "!" exceptions)
+#
+# Allowlist for the ClusterFuzzLite image context (docker build -f .clusterfuzzlite/Dockerfile .):
+# everything is excluded, and only what the fuzz build needs is let back in. Local-only files
+# (planning notes, vendored dependencies, build outputs, the git directory) can therefore never
+# enter an image, whatever a developer checkout holds.
+#
+# What the build needs: the root CMake project and its modules, the core and the kernel tiers, the
+# C tests and the fuzz targets that the root project adds as subdirectories, and the build script
+# that the Dockerfile copies.
+*
+!CMakeLists.txt
+!cmake
+!src/core
+!src/kernels
+!tests/c
+!tests/fuzz
+!.clusterfuzzlite/build.sh
