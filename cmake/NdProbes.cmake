@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: 2026 The NumPower contributors
 # Provenance: original        Spec: docs/spec/build.md#build-options
 # References: CMake documentation (CheckCCompilerFlag, CheckCSourceCompiles, CheckLinkerFlag);
-#             GCC manual (malloc attribute with a deallocator); Clang attribute reference
+#             GCC manual (malloc attribute with a deallocator); Clang attribute reference;
+#             Clang thread safety analysis documentation
 #
 # Compiler identification and configure-time probes shared by the other cmake/Nd*.cmake modules.
 #
@@ -22,6 +23,9 @@
 # ND_HAVE_ATTR_MALLOC_DEALLOC (0 or 1) comes from a -Werror compile probe of the two-argument
 # malloc attribute: GCC 11 and newer accept it; clang 18 rejects it and clang 23 ignores it with
 # -Wignored-attributes (an error under -Werror); cl does not know the syntax.
+#
+# ND_HAVE_TSA_C_MEMBERS (0 or 1) comes from a -Werror -Wthread-safety compile and link probe of
+# guarded_by on a C struct member (see nd_probe_tsa_c_members below); it is 0 for GCC and cl.
 
 include_guard(GLOBAL)
 
@@ -138,4 +142,42 @@ int main(void) { return 0; }
     endif()
   endif()
   set(ND_HAVE_ATTR_MALLOC_DEALLOC ${have} PARENT_SCOPE)
+endfunction()
+
+# nd_probe_tsa_c_members() sets ND_HAVE_TSA_C_MEMBERS to 1 only if the compiler resolves a
+# guarded_by attribute on a C struct member against the object the member is reached through.
+# The probe compiles and links (clang: -Werror -Wthread-safety; clang-cl: /WX /clang:-Wthread-safety)
+# a locked write to such a member. Measured: Clang 23.1.7 passes; Clang 21.1.6 reads the member
+# name as a free-standing capability and fails. Apple clang 17 fails the same way (test_platform.c
+# in CI; probe value pending CI). GCC and cl have no such attributes: 0.
+function(nd_probe_tsa_c_members)
+  set(have 0)
+  if(ND_IS_CLANG OR ND_IS_CLANGCL)
+    if(ND_IS_CLANGCL)
+      set(CMAKE_REQUIRED_FLAGS "/WX /clang:-Wthread-safety")
+    else()
+      set(CMAKE_REQUIRED_FLAGS "-Werror -Wthread-safety")
+    endif()
+    set(CMAKE_REQUIRED_QUIET ON)
+    check_c_source_compiles("
+struct __attribute__((capability(\"mutex\"))) nd_probe_mtx { int x; };
+void nd_probe_lock(struct nd_probe_mtx *m) __attribute__((acquire_capability(m)));
+void nd_probe_unlock(struct nd_probe_mtx *m) __attribute__((release_capability(m)));
+__attribute__((no_thread_safety_analysis)) void nd_probe_lock(struct nd_probe_mtx *m) { (void)m; }
+__attribute__((no_thread_safety_analysis)) void nd_probe_unlock(struct nd_probe_mtx *m) { (void)m; }
+struct nd_probe_locked { struct nd_probe_mtx lock; int n __attribute__((guarded_by(lock))); };
+int main(void) {
+  struct nd_probe_locked s = {{0}, 0};
+  int v;
+  nd_probe_lock(&s.lock);
+  v = ++s.n;
+  nd_probe_unlock(&s.lock);
+  return v - 1;
+}
+" ND_PROBE_TSA_C_MEMBERS)
+    if(ND_PROBE_TSA_C_MEMBERS)
+      set(have 1)
+    endif()
+  endif()
+  set(ND_HAVE_TSA_C_MEMBERS ${have} PARENT_SCOPE)
 endfunction()

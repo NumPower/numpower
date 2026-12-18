@@ -45,8 +45,10 @@ php tests/spike/run_probe.php --php <php> [--ext <dll|so>] [--ext-dir <dir>] [--
 
 Further options: `--cases a,b` runs only some cases, `--cost-modes`, `--cost-variants add,chain,assign`,
 `--cost-rounds N` (default 7), `--cost-iterations N` (default 2,000,000), `--move-iterations N` (default 100,000),
-`--timeout seconds`, `--keep-going` (exit 0 although a case failed). `php run_probe.php --from-json <json>` prints
-the summary of a document that an earlier run wrote, without running anything.
+`--timeout seconds`, `--keep-going` (exit 0 although a case failed), `--jit-unavailable` (this PHP has no usable JIT for a
+documented reason, as on macOS arm64 with ZTS: a `function` or `tracing` mode whose JIT assertion fails is reported as
+unavailable instead of failed; `tools/ci/jit_unavailable.php` checks the reason). `php run_probe.php --from-json <json>`
+prints the summary of a document that an earlier run wrote, without running anything.
 
 Every case of every mode runs in a fresh `php -n` process with `opcache.file_update_protection=0`:
 

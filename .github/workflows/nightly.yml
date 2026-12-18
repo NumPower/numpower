@@ -1231,6 +1231,9 @@ jobs:
   # (release builds). The JSON document and the Markdown summary are uploaded.
   # The probe runs against PHP builds from setup-php (Unix) and the official PHP and
   # devel pack (Windows), all release builds.
+  # macOS with ZTS has no usable JIT on GitHub-hosted runners (see the header of build.yml):
+  # those rows prove it with tools/ci/jit_unavailable.php and run the probe with
+  # --jit-unavailable, so the missing function and tracing modes are not failures.
   # ---------------------------------------------------------------------------
   spike-probe-unix:
     name: spike-probe-unix (${{ matrix.os }} ${{ matrix.php }} ${{ matrix.ts }})
@@ -1275,16 +1278,26 @@ jobs:
             --out "$RUNNER_TEMP/ext-probe" \
             --configure-args "--enable-numpower --enable-numpower-dev"
 
+      - name: The JIT is unavailable on macOS with ZTS (documented reason)
+        if: matrix.os == 'macos-15' && matrix.ts == 'zts'
+        run: php -n tools/ci/jit_unavailable.php --ext-dir "$(php-config --extension-dir)"
+
       # phpdbg is passed only when it belongs to the PHP under test (same version string);
       # setup-php does not always put a matching one on PATH.
       - name: Run the probe (JIT off, function, tracing; opcache on and off; phpdbg; cost)
+        env:
+          JIT_UNAVAILABLE: ${{ matrix.os == 'macos-15' && matrix.ts == 'zts' && '1' || '0' }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/probe"
           mkdir -p "$out"
+          # php-config prints NONE for --php-binary when it records neither the cli nor the cgi SAPI
+          # (Homebrew's php@8.4-zts and php@8.5-zts): fall back to the php next to php-config.
           php_bin="$(php-config --php-binary)"
+          [ -x "$php_bin" ] || php_bin="$(dirname "$(command -v php-config)")/php"
           args=(--php "$php_bin" --ext "$RUNNER_TEMP/ext-probe/modules/numpower.so" --ext-dir "$(php-config --extension-dir)"
                 --modes "off,function,tracing,nocache" --cost --out "$out/probe-${PROBE_ROW}.json")
+          if [ "$JIT_UNAVAILABLE" = 1 ]; then args+=(--jit-unavailable); fi
           want="$("$php_bin" -n -r 'echo PHP_VERSION;')"
           printf '<?php echo PHP_VERSION;' > "$RUNNER_TEMP/phpdbg-version.php"
           if command -v phpdbg >/dev/null 2>&1 && [ "$(phpdbg -qrr -n "$RUNNER_TEMP/phpdbg-version.php" 2>/dev/null)" = "$want" ]; then
@@ -1578,6 +1591,11 @@ jobs:
             exit 1
           }
           mkdir -p "$RUNNER_TEMP/handler-probe" "$RUNNER_TEMP/xdebug-out"
+          # php-config prints NONE for --php-binary when it records neither the cli nor the cgi SAPI:
+          # fall back to the php next to php-config, as tools/ci/build-ext.sh does.
+          php_bin="$(php-config --php-binary)"
+          [ -x "$php_bin" ] || php_bin="$(dirname "$(command -v php-config)")/php"
+          echo "PHP_BIN=$php_bin" >> "$GITHUB_ENV"
           bash tools/ci/build-ext.sh --php-config "$(command -v php-config)" --src "$GITHUB_WORKSPACE" \
             --out "$RUNNER_TEMP/ext-handlers" --cc gcc-14 \
             --configure-args "--enable-numpower --enable-numpower-dev"
@@ -1586,7 +1604,7 @@ jobs:
         if: matrix.driver == 'xdebug'
         run: |
           set -euo pipefail
-          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+          php -n tests/spike/run_probe.php --php "$PHP_BIN" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
             --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
             --extra-ini "zend_extension=xdebug,xdebug.mode=develop,xdebug.start_with_request=no" \
             --out "$RUNNER_TEMP/handler-probe/handlers-xdebug-develop-php${PHP_BRANCH}.json"
@@ -1595,7 +1613,7 @@ jobs:
         if: matrix.driver == 'xdebug'
         run: |
           set -euo pipefail
-          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+          php -n tests/spike/run_probe.php --php "$PHP_BIN" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
             --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
             --extra-ini "zend_extension=xdebug,xdebug.mode=coverage,xdebug.start_with_request=no" \
             --out "$RUNNER_TEMP/handler-probe/handlers-xdebug-coverage-php${PHP_BRANCH}.json"
@@ -1604,7 +1622,7 @@ jobs:
         if: matrix.driver == 'xdebug'
         run: |
           set -euo pipefail
-          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+          php -n tests/spike/run_probe.php --php "$PHP_BIN" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
             --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
             --extra-ini "zend_extension=xdebug,xdebug.mode=debug,xdebug.start_with_request=no" \
             --out "$RUNNER_TEMP/handler-probe/handlers-xdebug-debug-php${PHP_BRANCH}.json"
@@ -1613,7 +1631,7 @@ jobs:
         if: matrix.driver == 'xdebug'
         run: |
           set -euo pipefail
-          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+          php -n tests/spike/run_probe.php --php "$PHP_BIN" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
             --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
             --extra-ini "zend_extension=xdebug,xdebug.mode=profile,xdebug.start_with_request=yes,xdebug.output_dir=$RUNNER_TEMP/xdebug-out" \
             --out "$RUNNER_TEMP/handler-probe/handlers-xdebug-profile-php${PHP_BRANCH}.json"
@@ -1622,7 +1640,7 @@ jobs:
         if: matrix.driver == 'xdebug'
         run: |
           set -euo pipefail
-          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+          php -n tests/spike/run_probe.php --php "$PHP_BIN" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
             --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
             --extra-ini "zend_extension=xdebug,xdebug.mode=trace,xdebug.start_with_request=yes,xdebug.output_dir=$RUNNER_TEMP/xdebug-out" \
             --out "$RUNNER_TEMP/handler-probe/handlers-xdebug-trace-php${PHP_BRANCH}.json"
@@ -1631,7 +1649,7 @@ jobs:
         if: matrix.driver == 'pcov'
         run: |
           set -euo pipefail
-          php -n tests/spike/run_probe.php --php "$(php-config --php-binary)" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
+          php -n tests/spike/run_probe.php --php "$PHP_BIN" --ext "$RUNNER_TEMP/ext-handlers/modules/numpower.so" \
             --ext-dir "$(php-config --extension-dir)" --modes off,nocache --cases user_handlers --keep-going \
             --extra-ini "extension=pcov,pcov.enabled=1,pcov.directory=$GITHUB_WORKSPACE" \
             --out "$RUNNER_TEMP/handler-probe/handlers-pcov-php${PHP_BRANCH}.json"

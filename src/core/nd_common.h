@@ -199,6 +199,14 @@
 #error "ND_HAVE_ATTR_MALLOC_DEALLOC must be 0 or 1"
 #endif
 
+/* Result of the configure-time probe for guarded_by on a C struct member (see nd_annot.h). */
+#ifndef ND_HAVE_TSA_C_MEMBERS
+#define ND_HAVE_TSA_C_MEMBERS 0
+#endif
+#if ND_HAVE_TSA_C_MEMBERS != 0 && ND_HAVE_TSA_C_MEMBERS != 1
+#error "ND_HAVE_TSA_C_MEMBERS must be 0 or 1"
+#endif
+
 #ifndef ND_APPLE_CLANG_HAS_MALLOC_DEALLOC
 #define ND_APPLE_CLANG_HAS_MALLOC_DEALLOC 0
 #endif

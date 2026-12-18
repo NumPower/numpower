@@ -93,6 +93,7 @@ if (PHP_NUMPOWER != "no") {
 	var np_fp = "/fp:precise";
 	var np_std = "/std:c11 /Zc:preprocessor /utf-8";
 	var np_malloc_dealloc = 0;
+	var np_tsa_c_members = 0;
 	var np_clang_core = "";
 	var np_clang_pedantic = "";
 	if (CLANG_TOOLSET) {
@@ -122,6 +123,22 @@ if (PHP_NUMPOWER != "no") {
 				"__attribute__((malloc(nd_probe_release, 1))) void *nd_probe_acquire(void);",
 				"void *nd_probe_acquire(void) { return malloc(16); }"], "/WX")) {
 			np_malloc_dealloc = 1;
+		}
+		// guarded_by on a C struct member: 1 only when clang-cl resolves it against the object the member is
+		// reached through, checked with a locked access under /WX and -Wthread-safety. cl has no such attribute (0).
+		if (np_compile_ok(["struct __attribute__((capability(\"mutex\"))) nd_probe_mtx { int x; };",
+				"void nd_probe_lock(struct nd_probe_mtx *m) __attribute__((acquire_capability(m)));",
+				"void nd_probe_unlock(struct nd_probe_mtx *m) __attribute__((release_capability(m)));",
+				"struct nd_probe_locked { struct nd_probe_mtx lock; int n __attribute__((guarded_by(lock))); };",
+				"int nd_probe_bump(struct nd_probe_locked *s);",
+				"int nd_probe_bump(struct nd_probe_locked *s) {",
+				"  int v;",
+				"  nd_probe_lock(&s->lock);",
+				"  v = ++s->n;",
+				"  nd_probe_unlock(&s->lock);",
+				"  return v;",
+				"}"], "/WX /clang:-Wthread-safety")) {
+			np_tsa_c_members = 1;
 		}
 		var np_clang_names = ["-Wall", "-Wextra", "-Wconversion", "-Wsign-conversion", "-Wdouble-promotion",
 			"-Wshadow", "-Wundef", "-Wvla", "-Wcast-qual", "-Wstrict-prototypes", "-Wmissing-prototypes",
@@ -168,6 +185,7 @@ if (PHP_NUMPOWER != "no") {
 	var np_defs = "/DND_DEBUG=" + (PHP_NUMPOWER_DEBUG == "yes" ? "1" : "0")
 		+ " /DND_HARDENED=" + (PHP_NUMPOWER_HARDENING == "yes" ? "1" : "0")
 		+ " /DND_ANALYSIS=0 /DND_HAVE_ATTR_MALLOC_DEALLOC=" + np_malloc_dealloc
+		+ " /DND_HAVE_TSA_C_MEMBERS=" + np_tsa_c_members
 		+ " /DND_HAVE_ISA_X86_64_V2=" + np_isa.v2
 		+ " /DND_HAVE_ISA_X86_64_V3=" + np_isa.v3
 		+ " /DND_HAVE_ISA_X86_64_V4=" + np_isa.v4

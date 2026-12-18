@@ -218,7 +218,10 @@
         "clangcl",
         "dev"
       ],
-      "description": "clang-cl, dev configuration"
+      "description": "clang-cl, dev configuration; the configure fails when guarded_by on a C struct member is not usable (ND_EXPECT_TSA_C_MEMBERS)",
+      "cacheVariables": {
+        "ND_EXPECT_TSA_C_MEMBERS": "ON"
+      }
     },
     {
       "name": "clangcl-ubsan",
@@ -297,7 +300,10 @@
         "clang",
         "dev"
       ],
-      "description": "Clang, dev configuration"
+      "description": "Clang, dev configuration; the configure fails when guarded_by on a C struct member is not usable (ND_EXPECT_TSA_C_MEMBERS)",
+      "cacheVariables": {
+        "ND_EXPECT_TSA_C_MEMBERS": "ON"
+      }
     },
     {
       "name": "clang-hardened",
@@ -388,14 +394,15 @@
         "macos",
         "dev"
       ],
-      "description": "AddressSanitizer and UndefinedBehaviorSanitizer; clang from PATH, with the bin directory of ND_MACOS_LLVM (a Homebrew LLVM) in front when that variable is set",
+      "description": "AddressSanitizer and UndefinedBehaviorSanitizer; clang from PATH, with the bin directory of ND_MACOS_LLVM (a Homebrew LLVM) in front when that variable is set; the configure fails when that clang cannot resolve guarded_by on a C struct member (Apple clang cannot: configure with -DND_EXPECT_TSA_C_MEMBERS=OFF)",
       "environment": {
         "PATH": "$env{ND_MACOS_LLVM}/bin:$penv{PATH}"
       },
       "cacheVariables": {
         "ND_SANITIZER": "macos-asan",
         "CMAKE_C_COMPILER": "clang",
-        "ND_EXPECT_COMPILER": "clang"
+        "ND_EXPECT_COMPILER": "clang",
+        "ND_EXPECT_TSA_C_MEMBERS": "ON"
       }
     }
   ],

@@ -10,10 +10,13 @@
 #     extension is loaded before it, unless the PHP has that extension built in;
 #   * opcache on: file_update_protection=0, a 64M JIT buffer and opcache.jit set
 #     to disable, tracing or function; on PHP 8.3 and 8.4 opcache is a shared
-#     zend_extension and is loaded from php-config --extension-dir (8.5 and
-#     later link it in, so it must never be loaded);
+#     zend_extension and is loaded from php-config --extension-dir, or from the
+#     extension directory compiled into PHP when that is where it lives (Homebrew;
+#     8.5 and later link it in, so it must never be loaded);
 #   * opcache off: opcache.enable_cli=0;
 #   * jit_assert.php proves the requested mode really is active before any test runs;
+#     when it fails, it is run once more with the opcache log level raised, so that the
+#     reason opcache gives for a JIT that stays off is in the log;
 #   * the run fails on a non-zero runner status, on leak or sanitizer reports,
 #     on borked tests, and when no test passed at all.
 #
@@ -200,6 +203,24 @@ log="$report_dir/run-tests.log"
 php_ver=$("$php_bin" -n -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')
 
 # --- ini arguments -------------------------------------------------------------
+# opcache of PHP 8.3 and 8.4 is a shared zend_extension. Linux packages and source builds keep it in the
+# directory that php-config names. Homebrew keeps it in the extension directory compiled into PHP and points
+# php-config at its pecl directory, which holds only what pecl installs. Print the zend_extension value that
+# loads it: the plain name when php-config's directory has it, else the path in the compiled-in directory.
+opcache_zend_extension() {
+  local builtin
+  if [ -f "$ext_dir/opcache.so" ]; then
+    echo opcache
+    return 0
+  fi
+  builtin=$("$php_bin" -n -r 'echo ini_get("extension_dir");' 2>/dev/null || true)
+  if [ -n "$builtin" ] && [ -f "$builtin/opcache.so" ]; then
+    echo "$builtin/opcache.so"
+    return 0
+  fi
+  echo opcache
+}
+
 ini=(-d "extension_dir=$ext_dir")
 for name in ${with_ext[@]+"${with_ext[@]}"}; do
   case "$name" in
@@ -221,7 +242,7 @@ done
 ini+=(-d "extension=$ext")
 if [ "$opcache" = "on" ]; then
   case "$php_ver" in
-    8.3|8.4) ini+=(-d zend_extension=opcache) ;;
+    8.3|8.4) ini+=(-d "zend_extension=$(opcache_zend_extension)") ;;
   esac
   if [ "$jit" = "off" ]; then jit_ini="disable"; else jit_ini="$jit"; fi
   ini+=(-d opcache.enable=1 -d opcache.enable_cli=1 -d opcache.file_update_protection=0
@@ -254,7 +275,13 @@ echo "== extension: $ext"
 
 # --- the JIT mode must really be active before any test is trusted --------------
 echo "== jit_assert $jit"
-"$php_bin" -n ${ini[@]+"${ini[@]}"} "$HERE/jit_assert.php" "$jit" || die "jit_assert.php $jit failed"
+if ! "$php_bin" -n ${ini[@]+"${ini[@]}"} "$HERE/jit_assert.php" "$jit"; then
+  # Opcache logs why it turned the JIT off at a level that is hidden by default; ask once more,
+  # for this check only (never for the suite), so that the reason is in the log.
+  echo "== jit_assert $jit again with opcache.log_verbosity_level=4" >&2
+  "$php_bin" -n ${ini[@]+"${ini[@]}"} -d opcache.log_verbosity_level=4 "$HERE/jit_assert.php" "$jit" >&2 || true
+  die "jit_assert.php $jit failed"
+fi
 
 # --- run the suite -------------------------------------------------------------
 export REPORT_EXIT_STATUS=1

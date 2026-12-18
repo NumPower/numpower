@@ -14,6 +14,7 @@
  *                     [--cost] [--extra-ini k=v,...]
  *   further options: --cases a,b,c  --cost-modes m1,m2  --cost-rounds N  --cost-iterations N
  *                    --cost-variants add,chain,assign  --move-iterations N  --keep-going  --timeout seconds
+ *                    --jit-unavailable
  *   php run_probe.php --from-json <json>   prints the summary of a document that an earlier run wrote
  *
  * For every mode it runs every case of tests/spike/cases in a fresh process and parses the sections that the
@@ -27,6 +28,11 @@
  * each with opcache.file_update_protection=0. Before the cases of a mode the JIT state is asserted with
  * tools/ci/jit_assert.php; a mode whose assertion fails is reported and not run. With --phpdbg every case also
  * runs under "phpdbg -qrr". With --cost the predicate cost of cases/cost_add.php is measured.
+ *
+ * --jit-unavailable says that this PHP has no usable JIT for a documented reason (Apple Silicon with ZTS, see
+ * docs/spec/build.md#ci-matrix): a function or tracing mode whose assertion fails is then reported as unavailable
+ * and does not count as a failure. A mode whose assertion passes runs as usual, and every other failure still counts.
+ * Whether the JIT really is unavailable for the documented reason is checked by tools/ci/jit_unavailable.php.
  *
  * Output: one JSON document at --out (always outside the repository) and a Markdown summary on standard output.
  * tests/spike/README.md explains how the numbers map to the decision rules.
@@ -70,11 +76,11 @@ function rp_parse_args(array $argv): array
         'modes' => RP_ALL_MODES, 'phpdbg' => null, 'out' => null, 'cost' => false, 'extra-ini' => [],
         'cases' => RP_CASES, 'cost-modes' => null, 'cost-rounds' => 7, 'cost-iterations' => 2000000,
         'cost-variants' => ['add', 'chain', 'assign'], 'move-iterations' => 100000, 'keep-going' => false,
-        'timeout' => 900, 'from-json' => null,
+        'timeout' => 900, 'from-json' => null, 'jit-unavailable' => false,
     ];
     $valued = ['php', 'ext', 'ext-dir', 'modes', 'phpdbg', 'out', 'extra-ini', 'cases', 'cost-modes', 'cost-rounds',
         'cost-iterations', 'cost-variants', 'move-iterations', 'timeout', 'from-json'];
-    $flags = ['opcache-zend-ext', 'cost', 'keep-going'];
+    $flags = ['opcache-zend-ext', 'cost', 'keep-going', 'jit-unavailable'];
     for ($i = 1; $i < count($argv); $i++) {
         $arg = $argv[$i];
         if (!str_starts_with($arg, '--')) {
@@ -135,6 +141,7 @@ function rp_usage(string $error): never
         . "       [--modes off,function,tracing,nocache] [--phpdbg <phpdbg>] [--out <json>] [--cost]\n"
         . "       [--extra-ini k=v,...] [--cases a,b] [--cost-modes m1,m2] [--cost-rounds N] [--cost-iterations N]\n"
         . "       [--cost-variants add,chain,assign] [--move-iterations N] [--keep-going] [--timeout seconds]\n"
+        . "       [--jit-unavailable]\n"
         . "       php run_probe.php --from-json <json>\n");
     exit(2);
 }
@@ -212,7 +219,8 @@ function rp_php_info(string $php): array
 {
     $code = 'echo json_encode(["version" => PHP_VERSION, "id" => PHP_VERSION_ID, "zts" => (bool) PHP_ZTS, '
         . '"debug" => (bool) PHP_DEBUG, "sapi" => PHP_SAPI, "os_family" => PHP_OS_FAMILY, "os" => PHP_OS, '
-        . '"uname_s" => php_uname("s"), "uname_r" => php_uname("r"), "uname_m" => php_uname("m")]);';
+        . '"uname_s" => php_uname("s"), "uname_r" => php_uname("r"), "uname_m" => php_uname("m"), '
+        . '"extension_dir" => ini_get("extension_dir")]);';
     $run = rp_exec([$php, '-n', '-r', $code], 60);
     $info = json_decode($run['out'], true);
     if (!is_array($info)) {
@@ -220,6 +228,28 @@ function rp_php_info(string $php): array
         exit(2);
     }
     return $info;
+}
+
+/**
+ * The zend_extension value that loads opcache on PHP 8.4: the plain name when --ext-dir has it (Linux packages, Windows),
+ * else the path in the extension directory compiled into that PHP (Homebrew keeps it there and points php-config at its
+ * pecl directory).
+ */
+function rp_opcache_zend_extension(array $php, ?string $extDir): string
+{
+    $names = ['opcache.so', 'php_opcache.dll', 'opcache.dll'];
+    foreach ($names as $name) {
+        if ($extDir !== null && is_file($extDir . DIRECTORY_SEPARATOR . $name)) {
+            return 'opcache';
+        }
+    }
+    $builtin = (string) ($php['extension_dir'] ?? '');
+    foreach ($names as $name) {
+        if ($builtin !== '' && is_file($builtin . DIRECTORY_SEPARATOR . $name)) {
+            return $builtin . DIRECTORY_SEPARATOR . $name;
+        }
+    }
+    return 'opcache';
 }
 
 /** The ini settings of a mode (docs/spec/binding.md#fusion-probe, "Modes"). @return list<string> */
@@ -232,7 +262,7 @@ function rp_mode_ini(string $mode, array $php, array $opts): array
     $opcacheLoaded = $mode !== 'nocache';
     // 8.4 loads opcache as a zend_extension; 8.5 and later have it built in and must not load it.
     if ($opcacheLoaded && $php['id'] < 80500) {
-        $ini[] = 'zend_extension=opcache';
+        $ini[] = 'zend_extension=' . rp_opcache_zend_extension($php, $opts['ext-dir']);
     }
     if ($opts['ext'] !== null) {
         $ini[] = 'extension=' . $opts['ext'];
@@ -878,7 +908,8 @@ function rp_build_summary(array $result): array
         $assert = $result['jit_assert'][$mode] ?? ['ok' => false, 'output' => ''];
         $summary[] = "## Mode `$mode`";
         $summary[] = '';
-        $summary[] = 'JIT assertion: ' . ($assert['ok'] ? 'ok' : 'FAILED') . ' ' . $assert['output'];
+        $assertText = $assert['ok'] ? 'ok' : (($assert['expected_unavailable'] ?? false) ? 'unavailable, as expected' : 'FAILED');
+        $summary[] = 'JIT assertion: ' . $assertText . ' ' . $assert['output'];
         $summary[] = '';
         if (isset($cases['error'])) {
             $summary[] = $cases['error'];
@@ -904,13 +935,18 @@ function rp_build_summary(array $result): array
     return $summary;
 }
 
-/** The number of failed runs in a result document (a case that exited non-zero or printed a problem line). */
+/**
+ * The number of failed runs in a result document (a case that exited non-zero or printed a problem line, or a mode
+ * whose JIT assertion failed; not a mode that --jit-unavailable declared unavailable).
+ */
 function rp_count_failures(array $result): int
 {
     $failures = 0;
     foreach ($result['modes'] as $cases) {
         if (isset($cases['error'])) {
-            $failures++;
+            if (!($cases['expected'] ?? false)) {
+                $failures++;
+            }
             continue;
         }
         foreach ($cases as $name => $run) {
@@ -955,7 +991,11 @@ function rp_main(array $argv): int
         $assertOk = $assert['exit'] === 0;
         $result['jit_assert'][$mode] = ['ok' => $assertOk, 'output' => trim($assert['out']), 'stderr' => trim(substr($assert['err'], 0, 500))];
         if (!$assertOk) {
-            $result['modes'][$mode] = ['error' => 'the JIT state is not the requested one; the mode was not run'];
+            $expected = $opts['jit-unavailable'] && ($mode === 'function' || $mode === 'tracing');
+            $result['jit_assert'][$mode]['expected_unavailable'] = $expected;
+            $result['modes'][$mode] = $expected
+                ? ['error' => 'the JIT is unavailable on this PHP (--jit-unavailable); the mode was not run', 'expected' => true]
+                : ['error' => 'the JIT state is not the requested one; the mode was not run'];
             continue;
         }
         $cases = [];

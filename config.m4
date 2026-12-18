@@ -11,9 +11,9 @@ dnl Flag variables:
 dnl   NUMPOWER_CFLAGS          every translation unit (standard, floating-point policy, build macros, hardening)
 dnl   NUMPOWER_CORE_CFLAGS     src/core and src/kernels (core warning set, -fstrict-flex-arrays=3)
 dnl   NUMPOWER_BINDING_CFLAGS  src/php and src/php/spike (binding warning set, PHP headers as system headers)
-dnl Every optional flag goes through AX_CHECK_COMPILE_FLAG; the older GCC-argument helper of php.m4 is never used
-dnl because the php.m4 of newer PHP releases no longer defines it. Link flags go to NUMPOWER_SHARED_LIBADD, never
-dnl to a CFLAGS variable.
+dnl Every optional flag goes through AX_CHECK_COMPILE_FLAG, with -Werror, so that a flag the compiler only warns about
+dnl is left out; the older GCC-argument helper of php.m4 is never used because the php.m4 of newer PHP releases no
+dnl longer defines it. Link flags go to NUMPOWER_SHARED_LIBADD, never to a CFLAGS variable.
 dnl
 dnl PHP 8.3 and older are not supported (docs/spec/binding.md#version-gates): configure stops before it probes anything
 dnl when the PHP it is configured for is older than 8.4. The version comes from php-config --vernum, which phpize
@@ -47,9 +47,14 @@ PHP_ARG_ENABLE([numpower-hardening],
   [no],
   [no])
 
-dnl NUMPOWER_FLAG(variable, flag): append flag to variable when the compiler accepts it.
+dnl NUMPOWER_FLAG(variable, flag): append flag to variable when the compiler accepts it without a diagnostic.
+dnl The probe compiles with -Werror: Clang only warns about a -W option it does not know (-Wunknown-warning-option),
+dnl and the AX_CHECK_COMPILE_FLAG that PHP 8.4 ships with phpize (serial 7) does not add -Werror itself, while the one
+dnl of PHP 8.5 and later (serial 11) does. The probe unit has a prototype, so no probed warning has anything to report.
 AC_DEFUN([NUMPOWER_FLAG], [
-  AX_CHECK_COMPILE_FLAG([$2], [$1="[$]$1 $2"], [], [], [])
+  AX_CHECK_COMPILE_FLAG([$2], [$1="[$]$1 $2"], [], [-Werror],
+    [AC_LANG_SOURCE([[int nd_probe_unit(void);
+int nd_probe_unit(void) { return 0; }]])])
 ])
 
 dnl NUMPOWER_FLAGS(variable, flags): the same for a blank-separated list, one probe per flag.
@@ -161,6 +166,33 @@ void *nd_probe_acquire(void) { return malloc(16); }
   numpower_have_malloc_dealloc=0
   if test "$numpower_cv_attr_malloc_dealloc" = "yes"; then numpower_have_malloc_dealloc=1; fi
   NUMPOWER_CFLAGS="$NUMPOWER_CFLAGS -DND_HAVE_ATTR_MALLOC_DEALLOC=$numpower_have_malloc_dealloc"
+
+  dnl ND_HAVE_TSA_C_MEMBERS is 1 only when Clang resolves guarded_by on a C struct member against the object the member
+  dnl is reached through (-Werror -Wthread-safety probe); GCC has no such attribute, so the macro stays 0 there.
+  numpower_have_tsa_c_members=0
+  if test "$numpower_cv_cc_clang" = "yes"; then
+    AC_CACHE_CHECK([whether the compiler resolves guarded_by on a C struct member], [numpower_cv_tsa_c_members], [
+      numpower_save_CFLAGS=$CFLAGS
+      CFLAGS="$CFLAGS -Werror -Wthread-safety"
+      AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
+struct __attribute__((capability("mutex"))) nd_probe_mtx { int x; };
+void nd_probe_lock(struct nd_probe_mtx *m) __attribute__((acquire_capability(m)));
+void nd_probe_unlock(struct nd_probe_mtx *m) __attribute__((release_capability(m)));
+struct nd_probe_locked { struct nd_probe_mtx lock; int n __attribute__((guarded_by(lock))); };
+int nd_probe_bump(struct nd_probe_locked *s);
+int nd_probe_bump(struct nd_probe_locked *s) {
+  int v;
+  nd_probe_lock(&s->lock);
+  v = ++s->n;
+  nd_probe_unlock(&s->lock);
+  return v;
+}
+]])], [numpower_cv_tsa_c_members=yes], [numpower_cv_tsa_c_members=no])
+      CFLAGS=$numpower_save_CFLAGS
+    ])
+    if test "$numpower_cv_tsa_c_members" = "yes"; then numpower_have_tsa_c_members=1; fi
+  fi
+  NUMPOWER_CFLAGS="$NUMPOWER_CFLAGS -DND_HAVE_TSA_C_MEMBERS=$numpower_have_tsa_c_members"
 
   dnl ---------------------------------------------------------------- hardening (docs/spec/build.md#hardening)
   numpower_x86=no

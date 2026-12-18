@@ -32,6 +32,10 @@
 #   ND_EXPECT_COMPILER compiler family a preset needs: any, gcc, clang, appleclang, msvc or
 #                      clangcl. Configure stops when the compiler found is another one. The
 #                      gcc and clang presets leave the choice to the CC environment variable.
+#   ND_EXPECT_TSA_C_MEMBERS  ON makes the configure fail when the probe of guarded_by on a C
+#                      struct member (ND_HAVE_TSA_C_MEMBERS) comes out 0. The presets clang-dev,
+#                      clangcl-dev and macos-asan set it, so that the member guards cannot be
+#                      switched off by a compiler change without a failing row.
 #
 # Environment variables read by presets (no machine paths live in CMakePresets.json):
 #   ND_LLVM_BIN        directory with clang-cl.exe (the clangcl-* presets put it first on PATH)
@@ -68,6 +72,7 @@ set(ND_PHP_INCLUDE_DIRS "" CACHE STRING "PHP header directories (semicolon list)
 set(ND_PHP_ZEND_DEBUG "0" CACHE STRING "nd_php_check on Windows: ZEND_DEBUG value (0 or 1)")
 set(ND_EXTRA_C_FLAGS "" CACHE STRING "Extra flags (list) for every NumPower translation unit")
 set(ND_EXPECT_COMPILER "any" CACHE STRING "Compiler family a preset expects")
+set(ND_EXPECT_TSA_C_MEMBERS OFF CACHE BOOL "Fail the configure when guarded_by on C struct members is not usable")
 
 if(NOT ND_FUZZ_ENGINE MATCHES "^(none|libfuzzer|oss-fuzz)$")
   message(FATAL_ERROR "NumPower: ND_FUZZ_ENGINE must be none, libfuzzer or oss-fuzz (got '${ND_FUZZ_ENGINE}')")
@@ -117,6 +122,14 @@ include(NdIsa)
 nd_probe_malloc_dealloc()
 message(STATUS "ND_HAVE_ATTR_MALLOC_DEALLOC = ${ND_HAVE_ATTR_MALLOC_DEALLOC}")
 
+nd_probe_tsa_c_members()
+message(STATUS "ND_HAVE_TSA_C_MEMBERS = ${ND_HAVE_TSA_C_MEMBERS}")
+# A preset on a compiler that must check struct-member guards cannot lose that check silently:
+# if the probe came out 0 there, ND_GUARDED_BY would compile to nothing and no row would notice.
+if(ND_EXPECT_TSA_C_MEMBERS AND NOT ND_HAVE_TSA_C_MEMBERS)
+  message(FATAL_ERROR "NumPower: this preset expects ND_HAVE_TSA_C_MEMBERS=1, but the probe of guarded_by on a C struct member failed with ${CMAKE_C_COMPILER} (${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}). Measured: Clang 23.1.7 passes and Clang 21.1.6 fails; Apple clang 17 fails the same way (test_platform.c in CI; probe value pending CI). Use a newer clang, or configure with -DND_EXPECT_TSA_C_MEMBERS=OFF to build without the member guards.")
+endif()
+
 # ---------------------------------------------------------------------------------------------
 # Build macros: every translation unit gets each of them as 0 or 1 (docs/spec/build.md).
 # The ND_HAVE_ISA_* values come from the tier flag probes of cmake/NdIsa.cmake.
@@ -140,6 +153,7 @@ add_compile_definitions(
   ND_HAVE_ISA_X86_64_V4=${ND_HAVE_ISA_X86_64_V4}
   ND_HAVE_ISA_AARCH64=${ND_HAVE_ISA_AARCH64}
   ND_HAVE_ATTR_MALLOC_DEALLOC=${ND_HAVE_ATTR_MALLOC_DEALLOC}
+  ND_HAVE_TSA_C_MEMBERS=${ND_HAVE_TSA_C_MEMBERS}
   ND_MSVC_DEBUG_CRT=${ND_MSVC_DEBUG_CRT})
 
 # ---------------------------------------------------------------------------------------------

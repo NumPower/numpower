@@ -602,11 +602,16 @@ jobs:
           echo "ndcore library: $lib"
           echo "path=$lib" >> "$GITHUB_OUTPUT"
 
+      # The self-test covers the nm output of every object format, including the section-start
+      # labels that LLVM puts into arm64 Mach-O objects, on every row.
       - name: check_globals (${{ matrix.format }})
         shell: bash
         env:
           NDCORE_LIB: ${{ steps.lib.outputs.path }}
-        run: php tools/ci/check_globals.php --obj "$NDCORE_LIB" --format "$OBJ_FORMAT" --allow tools/ci/globals-allow.txt
+        run: |
+          set -euo pipefail
+          php tools/ci/check_globals.php --self-test
+          php tools/ci/check_globals.php --obj "$NDCORE_LIB" --format "$OBJ_FORMAT" --allow tools/ci/globals-allow.txt
 
       - name: check_no_zend_symbols
         shell: bash
@@ -624,6 +629,11 @@ jobs:
       - name: check_bans
         shell: bash
         run: php tools/ci/check_bans.php
+
+      # The verdict logic of the macOS ZTS JIT proof (build.yml, nightly.yml) on made-up opcache reports.
+      - name: jit_unavailable self-test
+        shell: bash
+        run: php tools/ci/jit_unavailable.php --self-test
 
       # tools/ci/check_phpt.php: header, banned items and the live-object epilogue of every phpt.
       - name: check_phpt

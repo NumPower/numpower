@@ -151,11 +151,23 @@ _Analysis_mode_(_Analysis_local_leak_checks_)
 
 #define ND_IGNORE(x) ((void)!(x))
 
-/* Thread-safety analysis (clang only). */
+/*
+ * Thread-safety analysis (clang only).
+ *   ND_GUARDED_BY(x) acts only when ND_HAVE_TSA_C_MEMBERS is 1. Older Clang (Clang 21.1.6 measured)
+ *                    reads the name x of a C struct member as a free-standing capability instead of
+ *                    the member of the object it is reached through, and rejects correct code under
+ *                    -Wthread-safety -Werror; Apple clang 17 fails the same way (test_platform.c in
+ *                    CI; probe value pending CI). The build probes this
+ *                    (docs/spec/build.md#build-options).
+ */
 
 #if ND_CC_CLANG && ND_HAS_ATTRIBUTE(capability)
 #define ND_CAPABILITY(x) __attribute__((capability(x)))
+#if ND_HAVE_TSA_C_MEMBERS
 #define ND_GUARDED_BY(x) __attribute__((guarded_by(x)))
+#else
+#define ND_GUARDED_BY(x)
+#endif
 #define ND_ACQUIRE(...) __attribute__((acquire_capability(__VA_ARGS__)))
 #define ND_RELEASE(...) __attribute__((release_capability(__VA_ARGS__)))
 #else

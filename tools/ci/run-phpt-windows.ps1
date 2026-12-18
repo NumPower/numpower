@@ -24,6 +24,16 @@
 # the same machine cannot attach to each other's segment. An opcache.cache_id given
 # through -ExtraIni wins.
 #
+# With opcache on and the JIT on (tracing or function) the suite runs with one worker
+# (run-tests -j1). On Windows the opcache segment is a named file mapping that exists
+# only while some process uses it, and the process that creates it fills in its
+# globals and JIT state after other processes may already be attached: with several
+# test processes starting and ending all the time, one of them can read a segment that
+# is not complete yet and die with an access violation and no output. One process at a
+# time never overlaps, so the segment is created, filled and released by one process
+# before the next one starts. -Jobs N replaces this choice (run-tests -jN); the other
+# runs keep the default worker count of run-tests.php.
+#
 # -WithExt <name> makes a shared extension available to the tests (gmp, bcmath):
 # nothing happens when the PHP has it built in, else it is loaded from -ExtDir;
 # when neither works the run stops, so that a test cannot degrade into a silent skip.
@@ -55,7 +65,10 @@ param(
     # comma or semicolon separated string.
     [string[]]$WithExt = @(),
     # Receives *.diff and *.out of failed tests (default: out\phpt-report in the repository).
-    [string]$ReportDir = ''
+    [string]$ReportDir = '',
+    # Test workers (run-tests -jN). 0 picks the default: 1 with opcache on and JIT tracing or function, the
+    # default of run-tests.php otherwise.
+    [int]$Jobs = 0
 )
 
 Set-StrictMode -Version 2.0
@@ -209,6 +222,7 @@ function Invoke-Run {
     if (-not (Test-Path -LiteralPath $jitAssert -PathType Leaf)) { Stop-Run 2 ("jit_assert.php not found next to this script: {0}" -f $jitAssert) }
     if ($Opcache -eq 'off' -and $Jit -ne 'off') { Stop-Run 2 ("-Jit {0} needs -Opcache on" -f $Jit) }
     if ($Repeat -lt 0) { Stop-Run 2 '-Repeat must not be negative' }
+    if ($Jobs -lt 0) { Stop-Run 2 '-Jobs must not be negative' }
 
     # Extensions the tests need: lower-case names only (they end up in a PHP code string and in an ini value).
     $withNames = New-Object System.Collections.Generic.List[string]
@@ -324,7 +338,13 @@ function Invoke-Run {
         if ($Opcache -eq 'off') { $jitMode = 'off' }
         $ja = Invoke-Streaming $phpExe (@('-n') + $ini.ToArray() + @($jitAssert, $jitMode)) $false
         Write-Step ("jit_assert {0}: exit {1}: {2}" -f $jitMode, $ja.ExitCode, $ja.Output.Trim())
-        if ($ja.ExitCode -ne 0) { Stop-Run 3 ("the JIT state is not '{0}'; refusing to run the suite" -f $jitMode) }
+        if ($ja.ExitCode -ne 0) {
+            # Opcache logs why it turned the JIT off at a level that is hidden by default; ask once more, for this
+            # check only (never for the suite), so that the reason is in the log.
+            $why = Invoke-Streaming $phpExe (@('-n') + $ini.ToArray() + @('-d', 'opcache.log_verbosity_level=4', $jitAssert, $jitMode)) $false
+            Write-Step ("jit_assert {0} again with opcache.log_verbosity_level=4: exit {1}: {2}" -f $jitMode, $why.ExitCode, $why.Output.Trim())
+            Stop-Run 3 ("the JIT state is not '{0}'; refusing to run the suite" -f $jitMode)
+        }
 
         # ---- 3. the suite
         $runArgs = New-Object System.Collections.Generic.List[string]
@@ -333,6 +353,9 @@ function Invoke-Run {
         $runArgs.Add('-q'); $runArgs.Add('--show-diff')
         if ($Asan) { $runArgs.Add('--asan') }
         if ($Repeat -gt 0) { $runArgs.Add('--repeat'); $runArgs.Add([string]$Repeat) }
+        $workers = $Jobs
+        if ($workers -eq 0 -and $Opcache -eq 'on' -and $Jit -ne 'off') { $workers = 1 }
+        if ($workers -gt 0) { $runArgs.Add('-j' + $workers); Write-Step ("test workers: {0}" -f $workers) }
         foreach ($t in $testPaths) { $runArgs.Add($t) }
         Write-Step ("running {0} test path(s)" -f $testPaths.Count)
         $run = Invoke-Streaming $phpExe $runArgs.ToArray() $true

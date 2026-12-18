@@ -7,7 +7,7 @@
 #
 #   ext-linux              setup-php PHP 8.4-8.6 (+ master), NTS/ZTS, gcc-14 and LLVM clang,
 #                          x86_64 and aarch64, JIT off / tracing / function
-#   ext-macos              the same on macos-15 with Apple clang
+#   ext-macos              the same on macos-15 with Apple clang; the ZTS rows have no JIT modes (below)
 #   ext-windows-official   php-windows-builder: official devel packs, MSVC, JIT off / tracing
 #   ext-windows-clangcl    PHP 8.6 NTS devel pack + LLVM clang-cl through build-ext-windows.ps1
 #   stub-checks            reserved names; arginfo regeneration without network access
@@ -17,8 +17,19 @@
 #
 # The suite runs with the gmp and bcmath extensions available (GMP and BcMath\Number
 # delegation tests): Unix rows pass --with-ext to run-phpt.sh, the clang-cl row passes -WithExt
-# to run-phpt-windows.ps1, and php-windows-builder rows pass -d extension=gmp to the runner
-# (bcmath is built into the official Windows builds).
+# to run-phpt-windows.ps1, and php-windows-builder rows pass -d extension_dir=php-bin\ext
+# -d extension=gmp to the runner (bcmath is built into the official Windows builds). The action
+# starts the test PHP with -n, so without an extension_dir the official build looks for gmp in its
+# compiled-in C:\php\ext, where nothing is installed; php-bin\ext is the ext directory of the build
+# that the action unpacks, relative to the build directory, which is where every test process runs.
+#
+# macOS with ZTS has no JIT to test on GitHub-hosted runners. PHP 8.4 and 8.5 build opcache without
+# a JIT for Apple Silicon with ZTS. PHP 8.6 builds one, but it needs pthread_jit_write_protect_np(),
+# which the macOS virtual machines of the runners do not support, so opcache turns the JIT off at
+# startup and logs the reason only at a level that is hidden by default. The ext-macos ZTS rows
+# therefore run the suite with opcache on and the JIT off, and tools/ci/jit_unavailable.php asserts
+# that the JIT really is unavailable for that reason, so that a runner change is noticed. JIT
+# tracing and function run on the NTS rows; the ZTS JIT is covered by the Linux and Windows rows.
 #
 # Supported PHP versions: 8.4 from 8.4.28, 8.5 from 8.5.13, 8.6 and later (PHP master rows may
 # fail without failing the workflow). PHP 8.3 is no longer supported and has no row here; the
@@ -112,10 +123,16 @@ jobs:
         run: |
           php -v
           php-config --version
-          php-config --php-binary
+          php-config --php-sapis
           php-config --extension-dir
           test "$(php -n -r 'echo (int) PHP_ZTS;')" = "$WANT_ZTS"
-          test "$("$(php-config --php-binary)" -n -r 'echo (int) PHP_ZTS;')" = "$WANT_ZTS"
+          # php-config prints NONE for --php-binary when it records neither the cli nor the cgi SAPI
+          # (Homebrew's php@8.4-zts and php@8.5-zts install it from a second, embed-only pass): fall
+          # back to the php next to php-config, as tools/ci/build-ext.sh does.
+          php_bin="$(php-config --php-binary)"
+          [ -x "$php_bin" ] || php_bin="$(dirname "$(command -v php-config)")/php"
+          echo "php for php-config: $php_bin"
+          test "$("$php_bin" -n -r 'echo (int) PHP_ZTS;')" = "$WANT_ZTS"
           # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
           # a branch name that resolves to an older patch release fails here, with the reason.
           php -n -r 'exit(PHP_VERSION_ID >= ([804 => 80428, 805 => 80513][intdiv(PHP_VERSION_ID, 100)] ?? 0) ? 0 : 1);' || {
@@ -204,12 +221,19 @@ jobs:
         env:
           WANT_ZTS: ${{ matrix.ts == 'zts' && '1' || '0' }}
         run: |
+          /usr/bin/clang --version
           php -v
           php-config --version
-          php-config --php-binary
+          php-config --php-sapis
           php-config --extension-dir
           test "$(php -n -r 'echo (int) PHP_ZTS;')" = "$WANT_ZTS"
-          test "$("$(php-config --php-binary)" -n -r 'echo (int) PHP_ZTS;')" = "$WANT_ZTS"
+          # php-config prints NONE for --php-binary when it records neither the cli nor the cgi SAPI
+          # (Homebrew's php@8.4-zts and php@8.5-zts install it from a second, embed-only pass): fall
+          # back to the php next to php-config, as tools/ci/build-ext.sh does.
+          php_bin="$(php-config --php-binary)"
+          [ -x "$php_bin" ] || php_bin="$(dirname "$(command -v php-config)")/php"
+          echo "php for php-config: $php_bin"
+          test "$("$php_bin" -n -r 'echo (int) PHP_ZTS;')" = "$WANT_ZTS"
           # The module refuses PHP 8.4 below 8.4.28 and 8.5 below 8.5.13 (docs/spec/binding.md#version-gates):
           # a branch name that resolves to an older patch release fails here, with the reason.
           php -n -r 'exit(PHP_VERSION_ID >= ([804 => 80428, 805 => 80513][intdiv(PHP_VERSION_ID, 100)] ?? 0) ? 0 : 1);' || {
@@ -232,12 +256,25 @@ jobs:
           bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext" \
             --jit off --with-ext gmp --with-ext bcmath --report-dir "$RUNNER_TEMP/phpt-report/off"
 
+      # ZTS rows: opcache on and the JIT off, then the proof that the JIT is unavailable (see the file header).
+      - name: phpt, opcache on, JIT off (ZTS)
+        if: matrix.ts == 'zts'
+        run: |
+          bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext" \
+            --jit off --opcache on --with-ext gmp --with-ext bcmath --report-dir "$RUNNER_TEMP/phpt-report/opcache"
+
+      - name: The JIT is unavailable on macOS with ZTS (documented reason)
+        if: matrix.ts == 'zts'
+        run: php -n tools/ci/jit_unavailable.php --ext-dir "$(php-config --extension-dir)"
+
       - name: phpt, JIT tracing
+        if: matrix.ts == 'nts'
         run: |
           bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext" \
             --jit tracing --with-ext gmp --with-ext bcmath --report-dir "$RUNNER_TEMP/phpt-report/tracing"
 
       - name: phpt, JIT function
+        if: matrix.ts == 'nts'
         run: |
           bash tools/ci/run-phpt.sh --php-config "$(command -v php-config)" --out "$RUNNER_TEMP/ext" \
             --jit function --with-ext gmp --with-ext bcmath --report-dir "$RUNNER_TEMP/phpt-report/function"
@@ -279,11 +316,18 @@ jobs:
       # JIT-off and JIT-tracing rows apart (the action names artifacts from php
       # version, ts and ref only, and upload-artifact refuses duplicates).
       # test-runner-args replaces the action's default runner flags, so every row repeats the
-      # defaults (to keep --show-diff and the slow-test report) and adds -d extension=gmp: the
-      # GMP delegation test needs it, and the official build ships gmp as a shared extension.
+      # defaults (to keep --show-diff and the slow-test report) and adds -d extension_dir=php-bin\ext
+      # -d extension=gmp: the GMP delegation test needs it, and the official build ships gmp as a
+      # shared extension. The action runs the test PHP with -n, so extension_dir would be the
+      # compiled-in C:\php\ext, where nothing is installed; php-bin\ext is the ext directory of the
+      # build the action unpacks, found relative to the build directory (the working directory of
+      # every test process), and a layout change shows up as a startup warning in every test.
       # The tracing rows also set opcache.file_update_protection=0: without it opcache skips
       # files written less than two seconds ago, which is every test file, and the JIT would
-      # never compile anything.
+      # never compile anything. They also run one test worker (the action's test-workers input,
+      # which it turns into -jN after the runner arguments): on Windows, opcache test processes that
+      # start together can crash on a shared-memory segment that another one is still setting up
+      # (see tools/ci/run-phpt-windows.ps1); the rows without opcache keep the action's 8 workers.
       - name: Build and test with php-windows-builder
         uses: php/php-windows-builder/extension@227d3cb94e4fd9e9ab9459020df2394ee9a00eb4 # 1.10.0
         with:
@@ -294,7 +338,8 @@ jobs:
           run-tests: true
           extension-ref: jit-${{ matrix.jit }}
           test-opcache-mode: ${{ matrix.jit == 'tracing' && 'on' || 'off' }}
-          test-runner-args: ${{ matrix.jit == 'tracing' && '-d opcache.jit=tracing -d opcache.jit_buffer_size=64M -d opcache.file_update_protection=0 -d extension=gmp -d open_basedir= -d output_buffering=0 -q --offline --show-diff --show-slow 1000 --set-timeout 120 -g FAIL,XFAIL,BORK,WARN,LEAK,SKIP' || '-d extension=gmp -d open_basedir= -d output_buffering=0 -q --offline --show-diff --show-slow 1000 --set-timeout 120 -g FAIL,XFAIL,BORK,WARN,LEAK,SKIP' }}
+          test-workers: ${{ matrix.jit == 'tracing' && '1' || '8' }}
+          test-runner-args: ${{ matrix.jit == 'tracing' && '-d opcache.jit=tracing -d opcache.jit_buffer_size=64M -d opcache.file_update_protection=0 -d extension_dir=php-bin\ext -d extension=gmp -d open_basedir= -d output_buffering=0 -q --offline --show-diff --show-slow 1000 --set-timeout 120 -g FAIL,XFAIL,BORK,WARN,LEAK,SKIP' || '-d extension_dir=php-bin\ext -d extension=gmp -d open_basedir= -d output_buffering=0 -q --offline --show-diff --show-slow 1000 --set-timeout 120 -g FAIL,XFAIL,BORK,WARN,LEAK,SKIP' }}
 
   ext-windows-clangcl:
     name: ext-windows-clangcl (php 8.6 nts, LLVM clang-cl)

@@ -15,7 +15,9 @@
  *
  * ELF:    readelf -SW and readelf -sW; sections .data*, .bss*, .tdata*, .tbss* (the read-only-after-relocation
  *         sections .data.rel.ro* are not writable at run time and are not flagged).
- * Mach-O: nm -m; sections __DATA,__data, __DATA,__bss, __DATA,__common, __thread_*, and common symbols.
+ * Mach-O: nm -m; sections __DATA,__data, __DATA,__bss, __DATA,__common, __thread_*, and common symbols. The
+ *         linker-private section labels "ltmpN" that LLVM emits for arm64 mark sections, not objects: they are
+ *         ignored when a named symbol defines the section and reported as "<no symbol>" when none does.
  * COFF:   llvm-nm type letters D d B b (and C), plus the .tls$ thread-local section (read through llvm-objdump -t).
  *
  * Exceptions come from an allow file with one entry per line: "symbol section reason ref". The symbol and the
@@ -213,35 +215,57 @@ function globals_parse_elf(string $sectionsText, string $symbolsText, int &$seen
 
 // ---------------------------------------------------------------- Mach-O
 
+/**
+ * Classify the section field of an nm -m line ("segment,section" or "common").
+ *
+ * @return array{0:bool,1:bool} writable, thread-local
+ */
+function globals_macho_section(string $sect): array
+{
+    $sec = str_contains($sect, ',') ? trim(explode(',', $sect, 2)[1]) : $sect;
+    $tls = str_starts_with($sec, '__thread_');
+    $writable = $sect === '__DATA,__data' || $sect === '__DATA,__bss' || $sect === '__DATA,__common'
+        || $sect === 'common' || $tls;
+    return [$writable, $tls];
+}
+
 /** @return list<GlobalsHit> */
 function globals_parse_macho(string $text, int &$seen = 0): array
 {
     $hits = [];
+    $labelled = [];
+    $named = [];
     $member = '';
     foreach (preg_split('/\r\n|\n|\r/', $text) ?: [] as $l) {
         if (preg_match('/^(.+?):$/', $l, $m) === 1 && !str_contains($l, ' ')) {
             $member = $m[1];
             continue;
         }
-        if (preg_match('/^\s*(?:[0-9a-f]+\s+)?\(([^)]*)\)\s+(?:\([^)]*\)\s+)*(?:external|non-external)\s+(?:\[[^\]]*\]\s+)*(\S.*?)\s*$/', $l, $m) !== 1) {
+        if (preg_match('/^\s*(?:[0-9a-f]+\s+)?\(([^)]*)\)\s+(?:\([^)]*\)\s+)*(external|non-external)\s+(?:\[[^\]]*\]\s+)*(\S.*?)\s*$/', $l, $m) !== 1) {
             continue;
         }
         $sect = $m[1];
-        $name = $m[2];
+        $name = $m[3];
         $seen++;
-        if (str_contains($sect, ',')) {
-            $segsec = $sect;
-            [$seg, $sec] = array_map('trim', explode(',', $sect, 2));
-        } else {
-            $segsec = $sect;
-            $seg = '';
-            $sec = $sect;
+        // LLVM's arm64 Mach-O assembler puts a linker-private label "ltmpN" at the start of every section so
+        // that relocations name a symbol rather than a section. It marks the section, not an object (a C
+        // symbol is "_ltmpN"): note the section and report it below only when no named symbol defines it.
+        if ($m[2] === 'non-external' && preg_match('/^ltmp\d+$/', $name) === 1) {
+            $labelled[$member][$sect] = true;
+            continue;
         }
-        $tls = str_starts_with($sec, '__thread_');
-        $writable = $segsec === '__DATA,__data' || $segsec === '__DATA,__bss' || $segsec === '__DATA,__common'
-            || $sect === 'common' || $tls;
+        $named[$member][$sect] = true;
+        [$writable, $tls] = globals_macho_section($sect);
         if ($writable) {
-            $hits[] = new GlobalsHit($member, $name, $sect === 'common' ? '__DATA,__common' : $segsec, $tls);
+            $hits[] = new GlobalsHit($member, $name, $sect === 'common' ? '__DATA,__common' : $sect, $tls);
+        }
+    }
+    foreach ($labelled as $mem => $sections) {
+        foreach (array_keys($sections) as $sect) {
+            [$writable, $tls] = globals_macho_section((string) $sect);
+            if ($writable && !isset($named[$mem][$sect])) {
+                $hits[] = new GlobalsHit((string) $mem, '<no symbol>', (string) $sect, $tls);
+            }
         }
     }
     return $hits;
@@ -561,6 +585,70 @@ TXT;
     $mArch = "lib.a(a.o):\n0000000000000040 (__DATA,__data) external _x\nlib.a(b.o):\n0000000000000040 (__TEXT,__text) external _y\n";
     $ma = globals_parse_macho($mArch);
     $t('macho: archive member header', count($ma) === 1 && $ma[0]->member === 'lib.a(a.o)');
+
+    // Mach-O from real objects: llvm-nm -m of an archive built with clang --target=arm64-apple-macos15 from three
+    // tiny C files. LLVM starts every arm64 section with a non-external label "ltmpN"; x86_64 objects have none.
+    // tls.o: a thread-local byte (the allowed thread token); lone.o: __DATA,__data defined only through inline
+    // assembly, so the section holds the label and no named symbol; named.o: a C global called ltmp1, whose symbol
+    // is "_ltmp1" next to the label "ltmp1".
+    $arm = <<<'TXT'
+tls.o:
+                 (undefined) external __tlv_bootstrap
+0000000000000020 (__TEXT,__text) external _get
+0000000000000000 (__TEXT,__text) external _nd_platform_thread_token
+0000000000000030 (__DATA,__thread_vars) non-external _nd_platform_thread_token_byte
+0000000000000098 (__DATA,__thread_bss) non-external _nd_platform_thread_token_byte$tlv$init
+0000000000000048 (__TEXT,__const) non-external _table
+0000000000000000 (__TEXT,__text) non-external ltmp0
+0000000000000098 (__DATA,__thread_bss) non-external ltmp1
+0000000000000030 (__DATA,__thread_vars) non-external ltmp2
+0000000000000048 (__TEXT,__const) non-external ltmp3
+0000000000000058 (__LD,__compact_unwind) non-external ltmp4
+
+lone.o:
+0000000000000000 (__TEXT,__text) external _get
+0000000000000000 (__TEXT,__text) non-external ltmp0
+0000000000000008 (__DATA,__data) non-external ltmp1
+0000000000000010 (__LD,__compact_unwind) non-external ltmp2
+
+named.o:
+0000000000000000 (__TEXT,__text) external _get
+000000000000000c (__DATA,__data) external _ltmp1
+0000000000000000 (__TEXT,__text) non-external ltmp0
+000000000000000c (__DATA,__data) non-external ltmp1
+0000000000000010 (__LD,__compact_unwind) non-external ltmp2
+TXT;
+    $x64 = <<<'TXT'
+                 (undefined) external __tlv_bootstrap
+0000000000000010 (__TEXT,__text) external _get
+0000000000000000 (__TEXT,__text) external _nd_platform_thread_token
+0000000000000023 (__DATA,__thread_vars) non-external _nd_platform_thread_token_byte
+00000000000000f0 (__DATA,__thread_bss) non-external _nd_platform_thread_token_byte$tlv$init
+000000000000003c (__TEXT,__const) non-external _table
+TXT;
+    $tokenAllow = 'nd_platform_thread_token_byte tls debug-only-thread-token docs/spec/build.md#static-analysis';
+    $armSeen = 0;
+    $armHits = globals_parse_macho($arm, $armSeen);
+    $armNames = array_map(static fn(GlobalsHit $h): string => $h->member . ' ' . $h->symbol . ' ' . $h->section, $armHits);
+    sort($armNames);
+    $t('macho arm64: labels are not objects; a writable section with only a label is reported', $armNames === [
+        'lone.o <no symbol> __DATA,__data',
+        'named.o _ltmp1 __DATA,__data',
+        'tls.o _nd_platform_thread_token_byte __DATA,__thread_vars',
+        'tls.o _nd_platform_thread_token_byte$tlv$init __DATA,__thread_bss',
+    ]);
+    $t('macho arm64: labels still count as symbols seen', $armSeen === 20);
+    $armAllow = globals_parse_allow($tokenAllow . "\n");
+    $armLeft = $syms(globals_filter($armHits, $armAllow, true));
+    sort($armLeft);
+    $t('macho arm64: a label next to an allowed symbol is ignored', $armLeft === ['<no symbol>', '_ltmp1'] && $armAllow[0]['used']);
+    $armTls = array_values(array_filter($armHits, static fn(GlobalsHit $h): bool => $h->tls));
+    $t('macho arm64: thread-local sections are recognised', count($armTls) === 2 && $armTls[0]->member === 'tls.o' && $armTls[1]->member === 'tls.o');
+    $armNoLabels = globals_parse_macho(preg_replace('/^.*non-external ltmp\d+(?:\R|\z)/m', '', $arm) ?? '');
+    $t('macho arm64: without the labels only the named symbols remain', count($armNoLabels) === 3);
+    $x64Hits = globals_parse_macho($x64);
+    $x64Allow = globals_parse_allow($tokenAllow . "\n");
+    $t('macho x86_64: the same two thread symbols and no labels', count($x64Hits) === 2 && globals_filter($x64Hits, $x64Allow, true) === []);
 
     // COFF: llvm-nm letters and llvm-objdump -t sections.
     $nm = <<<'TXT'
